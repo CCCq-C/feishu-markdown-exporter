@@ -97,7 +97,7 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
       search: async ({ id }) => {
         if (id > 100) return [{ state: "complete", bytesReceived: id === 101 ? 0 : 21,
           mime: id === 101 ? "video/mp4" : "application/json", filename: direct[id - 101] }];
-        return [{ state: "complete", filename: "C:\\Downloads\\" + saved[id - 1].filename }];
+        return [{ state: "complete", filename: "Downloads\\" + saved[id - 1].filename }];
       },
     },
   };

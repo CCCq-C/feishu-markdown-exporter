@@ -74,6 +74,39 @@ test("persistent errors have bounded foreground retries and defer Blob release u
   await assert.rejects(fetch(url));
 });
 
+test("disappeared records and unresponsive Chrome calls eventually release Blobs and the offscreen hold", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const mode of ["missing", "error", "no ID"]) {
+    let url, error;
+    const job = saveBlob(new Blob(["data"]), "lost.zip", async (type, data) => {
+      if (type === "download") {
+        url = data.url;
+        return mode === "no ID" ? new Promise(() => {}) : 25;
+      }
+      if (type === "cancel") return true;
+      if (mode === "error") throw new Error("worker unavailable");
+      return null;
+    }, noSleep).catch((e) => { error = e; });
+    await flush();
+    if (mode === "no ID") t.mock.timers.tick(30000);
+    await job;
+    assert.equal(error.message, mode === "no ID" ? "download_start_timeout" : "cancel_timeout");
+    assert.ok(resolveObjectURL(url));
+    for (const ms of [1000, 2000, 4000, 8000, 16000]) {
+      assert.equal(hasPendingDownloads(), true);
+      t.mock.timers.tick(ms);
+      await flush();
+    }
+    if (mode !== "missing") {
+      assert.ok(resolveObjectURL(url));
+      t.mock.timers.tick(15 * 60000);
+      await flush();
+    }
+    assert.equal(resolveObjectURL(url), undefined, mode);
+    assert.equal(hasPendingDownloads(), false, mode);
+  }
+});
+
 test("user cancellation terminates polling and a completion racing cancellation is honored", async () => {
   await assert.rejects(downloadFile(source, "file", async (method) => method === "download" ? 4 :
     { state: "interrupted", error: "USER_CANCELED" }, noSleep), /download_cancelled/);
@@ -116,7 +149,10 @@ test("startup timeout releases the job, cancels a late ID and retains its Blob u
       url = data.url;
       return new Promise((resolve) => { respond = resolve; });
     }
-    if (method === "cancel") cancelled = data.id;
+    if (method === "cancel") {
+      cancelled = data.id;
+      return new Promise(() => {});
+    }
     if (method === "search") return { state };
   }).catch((e) => { error = e; });
   await flush();
@@ -128,9 +164,13 @@ test("startup timeout releases the job, cancels a late ID and retains its Blob u
   assert.ok(resolveObjectURL(url));
   const second = await saveBlob(new Blob(["next"]), "next.zip", async (type) => type === "download" ? 22 : { state: "complete" });
   assert.equal(second, "next.zip");
+  t.mock.timers.tick(15 * 60000 - 1000);
   respond(21);
   await flush();
   assert.equal(cancelled, 21);
+  assert.ok(resolveObjectURL(url));
+  t.mock.timers.tick(2000);
+  await flush();
   assert.ok(resolveObjectURL(url));
   state = "interrupted";
   t.mock.timers.tick(10000);

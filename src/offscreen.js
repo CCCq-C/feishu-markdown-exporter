@@ -1,7 +1,7 @@
 import { prepareAssets, reasonLabel, reasons, sanitizeFilename } from "./assets.js";
 import { buildArchive } from "./archive.js";
 import { renderWord } from "./word.js";
-import { downloadFile, hasPendingDownloads, readChunks, saveBlob } from "./download.js";
+import { downloadFile, hasPendingDownloads, readChunks, saveBlob, waitForDownloads } from "./download.js";
 
 let state;
 let expiry;
@@ -66,7 +66,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       function disposeWhenIdle() {
         if (state !== job) return;
         if (hasPendingDownloads()) {
-          expiry = setTimeout(disposeWhenIdle, 10000);
+          waitForDownloads().then(disposeWhenIdle);
           return;
         }
         rpc("dispose", { generation: job.generation }).catch(() => {});

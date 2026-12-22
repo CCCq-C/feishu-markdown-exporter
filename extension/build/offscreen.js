@@ -2427,49 +2427,53 @@
   function childSources(block) {
     return [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children].filter((items) => Array.isArray(items) && items.length);
   }
-  function completeness(block) {
-    const seen = /* @__PURE__ */ new Set();
-    const stack = [block];
-    let content = 0;
-    while (stack.length) {
-      const node = stack.pop();
-      if (!node || seen.has(node)) continue;
-      seen.add(node);
-      const zone = node.zoneState || node.zone_state;
-      if (zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(node) || blockReference(node)) content++;
-      for (const source of childSources(node)) for (const child of source) stack.push(child);
-    }
-    return { content, nodes: seen.size };
+  function hasContent(block) {
+    const zone = block.zoneState || block.zone_state;
+    return zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(block) || blockReference(block);
   }
-  function moreComplete(candidate, current) {
-    if (candidate === current) return false;
-    const a = completeness(candidate), b = completeness(current);
-    return a.content > b.content || a.content === b.content && a.nodes > b.nodes;
+  function mergeBlocks(group, ancestors) {
+    if (group.length === 1) return group[0];
+    const primary = group.find(hasContent) || group[0];
+    const sources = group.flatMap(childSources);
+    if (!sources.length) return primary;
+    const fields = /* @__PURE__ */ Object.create(null);
+    for (const node of [...group, primary]) Object.assign(fields, Object.getOwnPropertyDescriptors(node));
+    delete fields.synced_children;
+    delete fields.innerBlockManager;
+    const parents = /* @__PURE__ */ new Set([...ancestors, ...group]);
+    fields.children = { enumerable: true, value: mergeSources(sources, parents) };
+    if (group.some((node) => !allowed(node) || !allowed(node.snapshot))) {
+      fields.canDownload = { enumerable: true, value: false };
+    }
+    if (group.some((node) => node.isAllDataReady === false)) fields.isAllDataReady = { enumerable: true, value: false };
+    return Object.create(Object.getPrototypeOf(primary), fields);
   }
   function childrenOf(block) {
     const sources = childSources(block);
     if (sources.length < 2) return sources[0]?.filter(Boolean) || [];
-    const children = [];
+    return mergeSources(sources, /* @__PURE__ */ new Set([block]));
+  }
+  function mergeSources(sources, ancestors) {
+    const groups = [];
     const positions = /* @__PURE__ */ new Map();
     for (const source of sources) {
       const counts = /* @__PURE__ */ new Map();
       for (const child of source) {
-        if (!child) continue;
+        if (!child || ancestors.has(child)) continue;
         const key = identity(child);
         const occurrence = counts.get(key) || 0;
         counts.set(key, occurrence + 1);
         if (!positions.has(key)) positions.set(key, []);
-        const indices = positions.get(key);
-        const position = indices[occurrence];
-        if (position === void 0) {
-          indices.push(children.length);
-          children.push(child);
-        } else if (moreComplete(child, children[position])) {
-          children[position] = child;
+        const matches = positions.get(key);
+        if (!matches[occurrence]) {
+          matches[occurrence] = [];
+          groups.push(matches[occurrence]);
         }
+        const group = matches[occurrence];
+        if (!group.includes(child)) group.push(child);
       }
     }
-    return children;
+    return groups.map((group) => mergeBlocks(group, ancestors));
   }
   function createAssetIds() {
     const available = /* @__PURE__ */ new Map(), restricted = /* @__PURE__ */ new Map();
@@ -10363,7 +10367,7 @@
       text = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       return "textFn" in options ? options.textFn(text, currentElementName, currentElement) : text;
     }
-    function hasContent(element, options) {
+    function hasContent2(element, options) {
       var i;
       if (element.elements && element.elements.length) for (i = 0; i < element.elements.length; ++i) switch (element.elements[i][options.typeKey]) {
         case "text":
@@ -10400,7 +10404,7 @@
           currentElement = element;
           currentElementName = element.name;
         }
-        xml.push(options.spaces && hasContent(element, options) ? "\n" + Array(depth + 1).join(options.spaces) : "");
+        xml.push(options.spaces && hasContent2(element, options) ? "\n" + Array(depth + 1).join(options.spaces) : "");
         xml.push("</" + elementName + ">");
       } else xml.push("/>");
       return xml.join("");
@@ -22106,27 +22110,35 @@
   var START_MS = 3e4;
   var STALL_MS = 12e4;
   var SEARCH_RETRIES = 3;
+  var MISSING_LIMIT = 5;
+  var UNCONFIRMED_MS = 15 * 6e4;
   var cleanups = /* @__PURE__ */ new Set();
   var hasPendingDownloads = () => cleanups.size > 0;
+  var waitForDownloads = () => Promise.allSettled(cleanups);
   function defer(task) {
     cleanups.add(task);
     const done = () => cleanups.delete(task);
     task.then(done, done);
     return task;
   }
-  async function query(rpc2, type, id) {
+  async function bounded(request, ms, fallback) {
     let timeout;
     try {
       return await Promise.race([
-        rpc2(type, { id }),
+        request,
         new Promise((resolve) => {
-          timeout = setTimeout(() => resolve(null), 5e3);
+          timeout = setTimeout(() => resolve(fallback), ms);
         })
       ]);
-    } catch {
-      return null;
     } finally {
       clearTimeout(timeout);
+    }
+  }
+  async function query(rpc2, type, id) {
+    try {
+      return await bounded(rpc2(type, { id }), 5e3);
+    } catch {
+      return void 0;
     }
   }
   function terminal(item) {
@@ -22135,23 +22147,17 @@
   async function startDownload(url, filename, rpc2) {
     const request = Promise.resolve(rpc2("download", { url, filename }));
     const expired = /* @__PURE__ */ Symbol("start timeout");
-    let timer;
-    try {
-      const id = await Promise.race([request, new Promise((resolve) => {
-        timer = setTimeout(() => resolve(expired), START_MS);
-      })]);
-      if (id === expired) {
-        const pendingId = defer(request.then(async (lateId) => {
-          if (Number.isInteger(lateId)) await query(rpc2, "cancel", lateId);
-          return lateId;
-        }, () => null));
-        throw Object.assign(new Error("download_start_timeout"), { pendingId });
-      }
-      if (!Number.isInteger(id)) throw new Error("download_failed");
-      return id;
-    } finally {
-      clearTimeout(timer);
+    const id = await bounded(request, START_MS, expired);
+    if (id === expired) {
+      const late = request.then((lateId) => {
+        if (Number.isInteger(lateId)) void query(rpc2, "cancel", lateId);
+        return lateId;
+      }, () => null);
+      const pendingId = defer(bounded(late, UNCONFIRMED_MS));
+      throw Object.assign(new Error("download_start_timeout"), { pendingId });
     }
+    if (!Number.isInteger(id)) throw new Error("download_failed");
+    return id;
   }
   async function cancelAndSettle(id, rpc2, wait, reason) {
     await query(rpc2, "cancel", id);
@@ -22210,12 +22216,18 @@
   async function releaseWhenSettled(url, pendingId, rpc2) {
     const id = await pendingId;
     if (Number.isInteger(id)) {
+      let missing = 0, unconfirmed = 0;
       for (let delay = 1e3; ; delay = Math.min(delay * 2, 3e4)) {
+        const start = Date.now();
         await new Promise((resolve) => {
           const timer = setTimeout(resolve, delay);
           timer?.unref?.();
         });
-        if (terminal(await query(rpc2, "search", id))) break;
+        const item = await query(rpc2, "search", id);
+        if (terminal(item)) break;
+        missing = item === null ? missing + 1 : 0;
+        unconfirmed = item?.state === "in_progress" ? 0 : unconfirmed + Math.max(delay, Date.now() - start);
+        if (missing >= MISSING_LIMIT || unconfirmed >= UNCONFIRMED_MS) break;
       }
     }
     URL.revokeObjectURL(url);
@@ -22311,7 +22323,7 @@ ${packed}\uFF0C\u5355\u72EC\u4E0B\u8F7D ${bypass}\uFF0C\u4EC5\u7559\u94FE\u63A5 
         function disposeWhenIdle() {
           if (state !== job) return;
           if (hasPendingDownloads()) {
-            expiry = setTimeout(disposeWhenIdle, 1e4);
+            waitForDownloads().then(disposeWhenIdle);
             return;
           }
           rpc("dispose", { generation: job.generation }).catch(() => {

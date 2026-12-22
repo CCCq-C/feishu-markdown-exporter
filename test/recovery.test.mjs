@@ -263,6 +263,40 @@ test("each source preserves repeated positions and an empty container cannot hid
   assert.equal(renderMarkdown({ root: normalizeBlock(nested) }), "included\n");
 });
 
+test("matched containers merge recursively by occurrence, keeping sample.mp4 and both paragraphs in ZIP and Word", async (t) => {
+  const video = { id: "v", type: "video", snapshot: { video: { name: "sample.mp4", url: host + "sample.mp4" } } };
+  const column = (...children) => ({ id: "column", type: "column", children });
+  const grid = (...children) => ({ id: "grid", type: "grid", children });
+  const original = grid(column(video), column(file("limited", "limited.pdf", "private")));
+  const synced = grid(column(text("a", "第一段"), text("b", "第二段")), { ...column(), permissions: { download: false } });
+  const block = { id: "sync", type: "synced_reference", children: [original], synced_children: [synced] };
+  const requests = [];
+  const session = mount(t, [block], async (url) => {
+    requests.push(url);
+    return new Response("video bytes", { headers: { "content-type": "video/mp4" } });
+  });
+  const model = await session.extract();
+  const [first, second] = model.root.children[0].children[0].children;
+  assert.deepEqual(first.children.map((node) => node.id), ["v", "a", "b"]);
+  assert.equal(second.children[0].snapshot.file.blocked, true);
+  const prepared = await prepareAssets(model, pipeline(session));
+  const zip = await zipOf(await buildArchive(model, prepared));
+  assert.equal(await zip.file("assets/sample.mp4").async("text"), "video bytes");
+  const md = await zip.file("test.md").async("text");
+  const xml = await word(model, (await prepareAssets(model, pipeline(session, "word"))).assets);
+  assert.match(md, /\.\/assets\/sample\.mp4/);
+  assert.ok(xml.includes(host + "sample.mp4"));
+  for (const body of [md, xml]) {
+    assert.match(body, /sample\.mp4[\s\S]*第一段[\s\S]*第二段/);
+    assert.equal(body.match(/第一段|第二段/g).length, 2);
+    assert.match(body, /无下载权限/);
+  }
+  assert.deepEqual(requests, [host + "sample.mp4"]);
+  assert.deepEqual(original.children[0].children, [video]);
+  synced.isAllDataReady = false;
+  assert.equal(normalizeBlock(block).children[0].pending, true);
+});
+
 test("one page asset key per permission context survives serialization, even with denied first", async (t) => {
   const shared = file("same", "document.pdf", "same", "sameToken");
   const denied = { ...shared, canDownload: false };

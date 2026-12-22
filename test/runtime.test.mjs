@@ -151,20 +151,20 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
   expirations.at(-1)();
   assert.equal((await popup.sendMessage({ target: "worker", type: "status" })).value, null);
 
-  await t.test("a timed-out start frees the job but keeps the offscreen Blob alive past idle expiry", async () => {
+  async function verifyIdleCleanup(missing) {
     rootBlockModel.children = [{ id: "body", type: "text", zoneState: { allText: "body" } }];
     const timers = new Map();
     const schedule = offscreen.setTimeout;
     offscreen.setTimeout = (fn, ms) => {
-      if (![30000, 180000, 10000, 1000].includes(ms)) return schedule(fn, ms);
+      if (![30000, 180000, 1000, 2000, 4000, 8000, 16000].includes(ms)) return schedule(fn, ms);
       timers.set(ms, fn);
       return -1;
     };
     const flush = () => new Promise((resolve) => setImmediate(resolve));
-    let late, cancelled, state = "in_progress";
+    let late, cancelled;
     worker.downloads.download = () => new Promise((resolve) => { late = resolve; });
     worker.downloads.cancel = async (id) => { cancelled = id; };
-    worker.downloads.search = async () => [{ state }];
+    worker.downloads.search = async () => missing ? [] : [{ state: "interrupted" }];
     await popup.sendMessage({ target: "worker", type: "start", format: "markdown" });
     for (let i = 0; i < 200 && !late; i++) await wait(5);
     assert.ok(late);
@@ -180,11 +180,16 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
     late(123);
     await flush();
     assert.equal(cancelled, 123);
-    state = "interrupted";
-    timers.get(1000)();
-    await flush();
+    for (const delay of missing ? [1000, 2000, 4000, 8000, 16000] : [1000]) {
+      assert.ok(handlers.offscreen);
+      assert.equal(blobs.size, 1);
+      timers.get(delay)();
+      await flush();
+    }
     assert.equal(blobs.size, 0);
-    timers.get(10000)();
     assert.equal((await popup.sendMessage({ target: "worker", type: "status" })).value, null);
-  });
+    offscreen.setTimeout = schedule;
+  }
+  await t.test("a timed-out start frees the job but keeps the offscreen Blob alive past idle expiry", () => verifyIdleCleanup(false));
+  await t.test("deleted download history releases the Blob and automatically closes the idle document", () => verifyIdleCleanup(true));
 });

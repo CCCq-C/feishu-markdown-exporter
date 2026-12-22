@@ -25,49 +25,53 @@
   function childSources(block) {
     return [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children].filter((items) => Array.isArray(items) && items.length);
   }
-  function completeness(block) {
-    const seen = /* @__PURE__ */ new Set();
-    const stack = [block];
-    let content = 0;
-    while (stack.length) {
-      const node = stack.pop();
-      if (!node || seen.has(node)) continue;
-      seen.add(node);
-      const zone = node.zoneState || node.zone_state;
-      if (zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(node) || blockReference(node)) content++;
-      for (const source of childSources(node)) for (const child of source) stack.push(child);
-    }
-    return { content, nodes: seen.size };
+  function hasContent(block) {
+    const zone = block.zoneState || block.zone_state;
+    return zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(block) || blockReference(block);
   }
-  function moreComplete(candidate, current) {
-    if (candidate === current) return false;
-    const a = completeness(candidate), b = completeness(current);
-    return a.content > b.content || a.content === b.content && a.nodes > b.nodes;
+  function mergeBlocks(group, ancestors) {
+    if (group.length === 1) return group[0];
+    const primary = group.find(hasContent) || group[0];
+    const sources = group.flatMap(childSources);
+    if (!sources.length) return primary;
+    const fields = /* @__PURE__ */ Object.create(null);
+    for (const node of [...group, primary]) Object.assign(fields, Object.getOwnPropertyDescriptors(node));
+    delete fields.synced_children;
+    delete fields.innerBlockManager;
+    const parents = /* @__PURE__ */ new Set([...ancestors, ...group]);
+    fields.children = { enumerable: true, value: mergeSources(sources, parents) };
+    if (group.some((node) => !allowed(node) || !allowed(node.snapshot))) {
+      fields.canDownload = { enumerable: true, value: false };
+    }
+    if (group.some((node) => node.isAllDataReady === false)) fields.isAllDataReady = { enumerable: true, value: false };
+    return Object.create(Object.getPrototypeOf(primary), fields);
   }
   function childrenOf(block) {
     const sources = childSources(block);
     if (sources.length < 2) return sources[0]?.filter(Boolean) || [];
-    const children = [];
+    return mergeSources(sources, /* @__PURE__ */ new Set([block]));
+  }
+  function mergeSources(sources, ancestors) {
+    const groups = [];
     const positions = /* @__PURE__ */ new Map();
     for (const source of sources) {
       const counts = /* @__PURE__ */ new Map();
       for (const child of source) {
-        if (!child) continue;
+        if (!child || ancestors.has(child)) continue;
         const key = identity(child);
         const occurrence = counts.get(key) || 0;
         counts.set(key, occurrence + 1);
         if (!positions.has(key)) positions.set(key, []);
-        const indices = positions.get(key);
-        const position = indices[occurrence];
-        if (position === void 0) {
-          indices.push(children.length);
-          children.push(child);
-        } else if (moreComplete(child, children[position])) {
-          children[position] = child;
+        const matches = positions.get(key);
+        if (!matches[occurrence]) {
+          matches[occurrence] = [];
+          groups.push(matches[occurrence]);
         }
+        const group = matches[occurrence];
+        if (!group.includes(child)) group.push(child);
       }
     }
-    return children;
+    return groups.map((group) => mergeBlocks(group, ancestors));
   }
   function createAssetIds() {
     const available = /* @__PURE__ */ new Map(), restricted = /* @__PURE__ */ new Map();
@@ -301,7 +305,7 @@
     if (type === "code") return { type, language: plain(snap.language) };
     return { type };
   }
-  function normalizeBlock(block, index = /* @__PURE__ */ new Map(), pending = new Set(pendingBlocks(block))) {
+  function normalizeBlock(block, index = /* @__PURE__ */ new Map(), pending = /* @__PURE__ */ new Set()) {
     const assetId = createAssetIds();
     const ancestors = /* @__PURE__ */ new Set();
     const root = visit(block, "root");
@@ -339,7 +343,11 @@
         snapshot: snapshotFor(block2, type, id, element),
         children: []
       };
-      if (pending.has(block2)) normalized.pending = true;
+      const children = childrenOf(block2);
+      if (pending.has(block2) || isPending(block2, children)) {
+        pending.add(block2);
+        normalized.pending = true;
+      }
       if (mediaOf(normalized)) {
         const data = normalized.snapshot[type];
         data.blocked ||= blocked;
@@ -348,7 +356,7 @@
         if (normalized.id !== originalId) normalized.originalId = originalId;
         if (!index.has(normalized.id)) index.set(normalized.id, { block: block2, normalized });
       }
-      normalized.children = childrenOf(block2).map((child, i) => visit(child, path + "-" + i, blocked)).filter(Boolean);
+      normalized.children = children.map((child, i) => visit(child, path + "-" + i, blocked)).filter(Boolean);
       ancestors.delete(block2);
       return normalized;
     }
@@ -358,18 +366,19 @@
     if (!root) throw new Error("\u672A\u627E\u5230\u98DE\u4E66\u6587\u6863\u6A21\u578B\uFF0C\u8BF7\u786E\u8BA4\u5F53\u524D\u9875\u9762\u5DF2\u52A0\u8F7D\u4E14\u6709\u9605\u8BFB\u6743\u9650\u3002");
     return root;
   }
+  function isPending(block, children) {
+    const snap = block.snapshot;
+    const media = mediaOf(block);
+    return [block.type, snap?.type, snap?.text?.type, snap?.content?.type, block.zoneState?.content?.type].includes("pending") || block.isAllDataReady === false || block.type === "synced_reference" && !block.isAllDataReady && !children.length || media && ["image", "video", "media"].includes(block.type) && !media.token && !media.url && !domSource(elementFor(block.id), block.type);
+  }
   function pendingBlocks(root) {
     const pending = [];
     const seen = /* @__PURE__ */ new Set();
     function visit(block) {
       if (!block || seen.has(block)) return;
       seen.add(block);
-      const snap = block.snapshot;
       const children = childrenOf(block);
-      const media = mediaOf(block);
-      if ([block.type, snap?.type, snap?.text?.type, snap?.content?.type, block.zoneState?.content?.type].includes("pending") || block.isAllDataReady === false || block.type === "synced_reference" && !block.isAllDataReady && !children.length || media && ["image", "video", "media"].includes(block.type) && !media.token && !media.url && !domSource(elementFor(block.id), block.type)) {
-        pending.push(block);
-      }
+      if (isPending(block, children)) pending.push(block);
       children.forEach(visit);
     }
     visit(root);
@@ -526,7 +535,7 @@
         const root = getRoot();
         if (!allowed(root) || !allowed(root.snapshot)) fail("\u5F53\u524D\u6587\u6863\u7981\u6B62\u4E0B\u8F7D\u3002");
         index.clear();
-        const pending = new Set(pendingBlocks(root));
+        const pending = /* @__PURE__ */ new Set();
         return checkedModel({
           title: plain(root.zoneState?.allText || document.title || "untitled").trim(),
           root: normalizeBlock(root, index, pending),

@@ -21,55 +21,61 @@ function childSources(block) {
     .filter((items) => Array.isArray(items) && items.length);
 }
 
-function completeness(block) {
-  // Equal-sized wrappers can contain an empty placeholder several levels down.
-  // Count actual content before structural nodes, visiting shared objects once.
-  const seen = new Set();
-  const stack = [block];
-  let content = 0;
-  while (stack.length) {
-    const node = stack.pop();
-    if (!node || seen.has(node)) continue;
-    seen.add(node);
-    const zone = node.zoneState || node.zone_state;
-    if (zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(node) || blockReference(node)) content++;
-    for (const source of childSources(node)) for (const child of source) stack.push(child);
-  }
-  return { content, nodes: seen.size };
+function hasContent(block) {
+  const zone = block.zoneState || block.zone_state;
+  return zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(block) || blockReference(block);
 }
 
-function moreComplete(candidate, current) {
-  if (candidate === current) return false;
-  const a = completeness(candidate), b = completeness(current);
-  return a.content > b.content || (a.content === b.content && a.nodes > b.nodes);
+function mergeBlocks(group, ancestors) {
+  if (group.length === 1) return group[0];
+  const primary = group.find(hasContent) || group[0];
+  const sources = group.flatMap(childSources);
+  if (!sources.length) return primary;
+
+  // Keep model accessors and the first populated block's attributes. Collapse
+  // all child sources once, without modifying the editor's live objects.
+  const fields = Object.create(null);
+  for (const node of [...group, primary]) Object.assign(fields, Object.getOwnPropertyDescriptors(node));
+  delete fields.synced_children;
+  delete fields.innerBlockManager;
+  const parents = new Set([...ancestors, ...group]);
+  fields.children = { enumerable: true, value: mergeSources(sources, parents) };
+  if (group.some((node) => !allowed(node) || !allowed(node.snapshot))) {
+    fields.canDownload = { enumerable: true, value: false };
+  }
+  if (group.some((node) => node.isAllDataReady === false)) fields.isAllDataReady = { enumerable: true, value: false };
+  return Object.create(Object.getPrototypeOf(primary), fields);
 }
 
 export function childrenOf(block) {
   const sources = childSources(block);
   if (sources.length < 2) return sources[0]?.filter(Boolean) || [];
-  const children = [];
+  return mergeSources(sources, new Set([block]));
+}
+
+function mergeSources(sources, ancestors) {
+  const groups = [];
   // Match the nth occurrence only with the nth occurrence in another source.
   // Keep every position in a single list, including repeated media references.
   const positions = new Map();
   for (const source of sources) {
     const counts = new Map();
     for (const child of source) {
-      if (!child) continue;
+      if (!child || ancestors.has(child)) continue;
       const key = identity(child);
       const occurrence = counts.get(key) || 0;
       counts.set(key, occurrence + 1);
       if (!positions.has(key)) positions.set(key, []);
-      const indices = positions.get(key);
-      const position = indices[occurrence];
-      if (position === undefined) {
-        indices.push(children.length);
-        children.push(child);
-      } else if (moreComplete(child, children[position])) {
-        children[position] = child;
+      const matches = positions.get(key);
+      if (!matches[occurrence]) {
+        matches[occurrence] = [];
+        groups.push(matches[occurrence]);
       }
+      const group = matches[occurrence];
+      if (!group.includes(child)) group.push(child);
     }
   }
-  return children;
+  return groups.map((group) => mergeBlocks(group, ancestors));
 }
 
 // One registry per tree, shared by all descendants. A real ID may also look

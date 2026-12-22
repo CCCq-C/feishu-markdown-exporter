@@ -78,7 +78,7 @@ function snapshotFor(block, type, id, element) {
   return { type };
 }
 
-export function normalizeBlock(block, index = new Map(), pending = new Set(pendingBlocks(block))) {
+export function normalizeBlock(block, index = new Map(), pending = new Set()) {
   const assetId = createAssetIds();
   const ancestors = new Set();
   const root = visit(block, "root");
@@ -118,7 +118,13 @@ export function normalizeBlock(block, index = new Map(), pending = new Set(pendi
       snapshot: snapshotFor(block, type, id, element),
       children: [],
     };
-    if (pending.has(block)) normalized.pending = true;
+    // Matched containers are transient views. Check readiness on this same
+    // traversal rather than comparing identities from two separate merges.
+    const children = childrenOf(block);
+    if (pending.has(block) || isPending(block, children)) {
+      pending.add(block);
+      normalized.pending = true;
+    }
     if (mediaOf(normalized)) {
       const data = normalized.snapshot[type];
       data.blocked ||= blocked;
@@ -127,7 +133,7 @@ export function normalizeBlock(block, index = new Map(), pending = new Set(pendi
       if (normalized.id !== originalId) normalized.originalId = originalId;
       if (!index.has(normalized.id)) index.set(normalized.id, { block, normalized });
     }
-    normalized.children = childrenOf(block).map((child, i) => visit(child, path + "-" + i, blocked)).filter(Boolean);
+    normalized.children = children.map((child, i) => visit(child, path + "-" + i, blocked)).filter(Boolean);
     ancestors.delete(block);
     return normalized;
   }
@@ -139,21 +145,23 @@ export function getRoot(page = window) {
   return root;
 }
 
+function isPending(block, children) {
+  const snap = block.snapshot;
+  const media = mediaOf(block);
+  return [block.type, snap?.type, snap?.text?.type, snap?.content?.type, block.zoneState?.content?.type].includes("pending") ||
+    block.isAllDataReady === false ||
+    (block.type === "synced_reference" && !block.isAllDataReady && !children.length) ||
+    (media && ["image", "video", "media"].includes(block.type) && !media.token && !media.url && !domSource(elementFor(block.id), block.type));
+}
+
 function pendingBlocks(root) {
   const pending = [];
   const seen = new Set();
   function visit(block) {
     if (!block || seen.has(block)) return;
     seen.add(block);
-    const snap = block.snapshot;
     const children = childrenOf(block);
-    const media = mediaOf(block);
-    if ([block.type, snap?.type, snap?.text?.type, snap?.content?.type, block.zoneState?.content?.type].includes("pending") ||
-      block.isAllDataReady === false ||
-      (block.type === "synced_reference" && !block.isAllDataReady && !children.length) ||
-      (media && ["image", "video", "media"].includes(block.type) && !media.token && !media.url && !domSource(elementFor(block.id), block.type))) {
-      pending.push(block);
-    }
+    if (isPending(block, children)) pending.push(block);
     children.forEach(visit);
   }
   visit(root);
@@ -317,7 +325,7 @@ export function createSession() {
       const root = getRoot();
       if (!allowed(root) || !allowed(root.snapshot)) fail("当前文档禁止下载。");
       index.clear();
-      const pending = new Set(pendingBlocks(root));
+      const pending = new Set();
       return checkedModel({
         title: plain(root.zoneState?.allText || document.title || "untitled").trim(),
         root: normalizeBlock(root, index, pending), pendingCount: pending.size, pageUrl: baseUrl(),

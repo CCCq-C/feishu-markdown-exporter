@@ -29,6 +29,7 @@ export async function renderWord(documentModel, imageAssets = []) {
   const assetsById = imageAssets instanceof Map ? imageAssets :
     new Map(imageAssets.filter((asset) => asset?.id && asset?.base64).map((asset) => [String(asset.id), asset]));
   const children = renderBlocks(childrenOf(documentModel?.root), assetsById);
+  if (documentModel?.root?.pending) children.unshift(new Paragraph("（文档未加载完成，请查看原文）"));
   if (!children.length) throw new Error("没有可导出的正文，请确认文档已加载。");
   const document = new Document({
     creator: "Feishu Markdown Exporter",
@@ -40,7 +41,11 @@ export async function renderWord(documentModel, imageAssets = []) {
 }
 
 function renderBlocks(blocks, assetsById) {
-  return blocks.flatMap((block) => renderBlock(block, assetsById));
+  return blocks.flatMap((block) => {
+    const paragraphs = renderBlock(block, assetsById);
+    if (block.pending) paragraphs.unshift(new Paragraph("（此处内容未加载完成，请查看原文）"));
+    return paragraphs;
+  });
 }
 
 function renderBlock(block, assetsById) {

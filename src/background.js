@@ -4,26 +4,41 @@ export function isSupportedDocumentUrl(url) {
   return isNativeUrl(url) && /^https:\/\/[^/]+\/(?:wiki|docx)\/[^/?#]+/i.test(url);
 }
 
-let creating;
-async function hasOffscreen() {
-  return (await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length > 0;
+// Serialize the check together with creation, job admission and disposal.
+let lifecycle = Promise.resolve();
+function serialized(operation) {
+  const next = lifecycle.then(operation);
+  lifecycle = next.catch(() => {});
+  return next;
 }
 
-async function ensureOffscreen() {
-  if (creating) return creating;
-  if (await hasOffscreen()) return;
-  creating ??= chrome.offscreen.createDocument({
-    url: "offscreen.html", reasons: ["BLOBS"],
-    justification: "在本机生成 Markdown ZIP 或 Word 文件，在下载结束后释放 Blob URL。",
-  }).finally(() => { creating = null; });
-  await creating;
+async function context() {
+  const [document] = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
+  return document;
 }
 
 async function start(format) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id || !isSupportedDocumentUrl(tab.url)) throw new Error("请先打开可阅读的飞书或 Lark Wiki / Docx 文档。");
-  await ensureOffscreen();
+  if (!await context()) {
+    await chrome.offscreen.createDocument({
+      url: "offscreen.html", reasons: ["BLOBS"],
+      justification: "在本机生成 Markdown ZIP 或 Word 文件，在下载结束后释放 Blob URL。",
+    });
+  }
   return chrome.runtime.sendMessage({ target: "offscreen", type: "run", format, tabId: tab.id, pageUrl: tab.url });
+}
+
+const status = () => chrome.runtime.sendMessage({ target: "offscreen", type: "status" });
+
+async function dispose(generation, documentId) {
+  const current = await context();
+  if (!current || current.documentId !== documentId || !Number.isSafeInteger(generation)) return false;
+  // Query the owner: a suspended service worker may have lost all local state.
+  const state = await status();
+  if (state?.running !== false || state.generation !== generation) return false;
+  await chrome.offscreen.closeDocument();
+  return true;
 }
 
 async function page({ tabId, documentId, pageUrl, action, args }) {
@@ -56,8 +71,8 @@ async function handle(message, sender) {
   const runtime = chrome.runtime;
   if (sender.id !== runtime.id) throw new Error("非法来源。");
   if (sender.url === runtime.getURL("popup.html")) {
-    if (message.type === "start") return start(message.format === "word" ? "word" : "markdown");
-    if (message.type === "status") return await hasOffscreen() ? runtime.sendMessage({ target: "offscreen", type: "status" }) : null;
+    if (message.type === "start") return serialized(() => start(message.format === "word" ? "word" : "markdown"));
+    if (message.type === "status") return serialized(async () => await context() ? status() : null);
   }
   if (sender.url !== runtime.getURL("offscreen.html")) throw new Error("非法来源。");
   switch (message.type) {
@@ -71,11 +86,15 @@ async function handle(message, sender) {
     case "search": {
       const [item] = await chrome.downloads.search({ id: message.id });
       if (!item || item.byExtensionId && item.byExtensionId !== runtime.id) return null;
-      return { state: item.state, filename: item.filename?.split(/[\\/]/).pop(), error: item.error, mime: item.mime };
+      const { state, error, mime, paused, bytesReceived, totalBytes, fileSize } = item;
+      return { state, error, mime, paused, bytesReceived, totalBytes, fileSize, filename: item.filename?.split(/[\\/]/).pop() };
     }
+    case "cancel":
+      if (!Number.isInteger(message.id)) throw new Error("无效下载编号。");
+      await chrome.downloads.cancel(message.id);
+      return true;
     case "dispose":
-      await chrome.offscreen.closeDocument();
-      return null;
+      return serialized(() => dispose(message.generation, sender.documentId));
     default: throw new Error("未知操作。");
   }
 }

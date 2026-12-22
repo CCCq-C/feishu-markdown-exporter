@@ -72,10 +72,12 @@ function renderBlock(block, assets) {
 export function renderMarkdown(model, assets = new Map()) {
   const parts = [];
   function visit(block) {
+    if (block.pending) parts.push("（此处内容未加载完成，请查看原文）");
     const result = renderBlock(block, assets);
     if (result) parts.push(result);
     childrenOf(block).forEach(visit);
   }
+  if (model.root?.pending) parts.push("（文档未加载完成，请查看原文）");
   childrenOf(model.root).forEach(visit);
   return parts.length ? parts.join("\n\n") + "\n" : "";
 }

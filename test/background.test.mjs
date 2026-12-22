@@ -22,7 +22,7 @@ test("download waits for completion and returns actual renamed file", async () =
   const filename = await downloadFile("http://docs.feishu.cn/a", "clip.mp4", async (method, args) => {
     if (method === "download") return 29;
     assert.equal(args.id, 29);
-    return n++ ? { state: "complete", filename: "clip (1).mp4" } : { state: "in_progress" };
+    return n++ ? { state: "complete", bytesReceived: 9, filename: "clip (1).mp4" } : { state: "in_progress" };
   }, async () => {});
   assert.equal(n, 2);
   assert.equal(filename, "clip (1).mp4");
@@ -38,8 +38,9 @@ test("interrupted and missing downloads fail, object URLs released on either out
         return 9;
       }
       return result;
-    });
+    }, async () => {});
     if (result?.state === "complete") assert.equal(await promise, "test.zip");
+    else if (!result) await assert.rejects(promise, /cancel_timeout/);
     else await assert.rejects(promise, /download_interrupted/);
     await assert.rejects(fetch(url));
   }

@@ -74,7 +74,7 @@ test("sanitizes traversal, devices, control characters, case-insensitive duplica
 
 test("one ZIP, STORE binary, ID-based encoded local paths even with remote or empty image URL, no success report", async () => {
   const first = media("a", "image", "猫 #50% (1).png", host + "temp.png?sign=secret");
-  const input = model(first, media("ab", "image", "blank.png", "", { token: "t" }), first,
+  const input = model(first, media("ab", "image", "blank.png", "", { token: "t" }), { type: "column", children: [first] },
     media("v", "video", "movie.mp4", host + "video"), media("p", "file", "../spec.pdf", host + "spec"));
   const prepared = await prepareAssets(input, defaults);
   assert.deepEqual(prepared.counts, { image: 2, video: 1, file: 1, bypass: 0, link: 0, failed: 0 });
@@ -128,7 +128,8 @@ test("per-resource failure isolation, empty image, blocked media, embeds, stream
   assert.match(md, /empty.png/);
   assert.match(md, /流媒体/);
   assert.match(md, /youtube\.com/);
-  assert.match(md, /https:\/\/team.feishu.cn\/forbidden/);
+  assert.doesNotMatch(md, /https:\/\/team.feishu.cn\/forbidden/);
+  assert.ok(md.includes(doc + "#broken"));
   assert.equal(md.match(/\.\/assets\//g).length, 1);
 });
 
@@ -179,7 +180,8 @@ test("Word embeds supported image types and preserves linked video, audio, attac
   assert.equal(zip.file(/^word\/media\/.+/).length, 4);
   assert.match(xml, /不支持该图片格式/);
   assert.match(xml, /地址失效/);
-  for (const part of ["clip", "book", "track", "live.m3u8", "bilibili.com", "webp", "missing"]) assert.ok(links.includes(part), part);
+  for (const part of ["clip", "book", "track", "live.m3u8", "bilibili.com", "webp", doc + "#x"]) assert.ok(links.includes(part), part);
+  assert.ok(!links.includes(host + "missing"));
 });
 
 test("empty documents fail and a reserved report name cannot overwrite content", async () => {

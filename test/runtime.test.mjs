@@ -18,7 +18,7 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
   const tab = { id: 17, url: "https://team.feishu.cn/docx/abc" };
   const source = "https://team.feishu.cn/media/native.mp4";
   const bytes = new Uint8Array(1024 * 1024 + 1).fill(23);
-  const requests = [], saved = [], handlers = {};
+  const requests = [], saved = [], handlers = {}, expirations = [], direct = [];
   const blobs = new Map();
   const rootBlockModel = {
     type: "page", zoneState: { allText: "原文" }, children: [
@@ -32,7 +32,8 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
     ],
   };
   const page = vm.createContext({
-    URL, Blob, btoa, AbortController, setTimeout, clearTimeout, location: new URL(tab.url),
+    URL, Blob, btoa, AbortController, clearTimeout, location: new URL(tab.url),
+    setTimeout: (fn, ms) => ms === 300 ? queueMicrotask(fn) : setTimeout(fn, ms),
     window: { PageMain: { blockManager: { rootBlockModel } } }, document: { querySelector: () => null },
     fetch: async (url) => {
       requests.push(url);
@@ -62,13 +63,17 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
   }
   const offscreen = vm.createContext({
     chrome: { runtime: runtime("offscreen") }, URL: LocalURL, Blob, atob, TextEncoder, TextDecoder,
-    setTimeout: (callback, ms) => setTimeout(callback, ms).unref(), clearTimeout, setImmediate, clearImmediate,
+    setTimeout: (callback, ms) => ms === 180000 ? expirations.push(callback) : setTimeout(callback, ms).unref(),
+    clearTimeout, setImmediate, clearImmediate,
   });
   offscreen.window = offscreen.self = offscreen;
   const worker = {
     runtime: runtime("worker"),
     tabs: { query: async () => [tab] },
-    offscreen: { createDocument: async () => vm.runInContext(script("offscreen.js"), offscreen) },
+    offscreen: {
+      createDocument: async () => vm.runInContext(script("offscreen.js"), offscreen),
+      closeDocument: async () => { delete handlers.offscreen; },
+    },
     scripting: { executeScript: async ({ target, world, files, func, args }) => {
       assert.equal(target.tabId, tab.id);
       assert.equal(world, "MAIN");
@@ -82,10 +87,18 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
     } },
     downloads: {
       download: async ({ url, filename }) => {
+        if (url.startsWith("https:")) {
+          direct.push(filename);
+          return 100 + direct.length;
+        }
         saved.push({ filename, data: await blobs.get(url).arrayBuffer() });
         return saved.length;
       },
-      search: async ({ id }) => [{ state: "complete", filename: "C:\\Downloads\\" + saved[id - 1].filename }],
+      search: async ({ id }) => {
+        if (id > 100) return [{ state: "complete", bytesReceived: id === 101 ? 0 : 21,
+          mime: id === 101 ? "video/mp4" : "application/json", filename: direct[id - 101] }];
+        return [{ state: "complete", filename: "C:\\Downloads\\" + saved[id - 1].filename }];
+      },
     },
   };
   vm.runInNewContext(script("background.js"), { chrome: worker, URL });
@@ -115,4 +128,26 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
   assert.equal(saved[1].filename, "原文.docx");
   assert.ok((await JSZip.loadAsync(saved[1].data, { checkCRC32: true })).file("word/document.xml"));
   assert.deepEqual(requests, [source, "https://team.feishu.cn/fail", "https://team.feishu.cn/cover", "https://team.feishu.cn/cover"]);
+  rootBlockModel.children = [
+    { id: "p", type: "text", snapshot: { type: "pending" } },
+    ...["empty", "json"].map((id) => ({ id, type: "video", snapshot: {
+      video: { name: id + ".mp4", url: source + "?sign=test-" + id, size: 60000000 },
+    } })),
+  ];
+  const summary = await run("markdown");
+  assert.match(summary, /单独下载 0，.*失败 3/);
+  assert.match(summary, /未加载完成的内容块 1 个/);
+  assert.deepEqual(direct, ["empty.mp4", "json.mp4"]);
+  const partial = await JSZip.loadAsync(saved[2].data);
+  const report = await partial.file("_export-report.md").async("text");
+  assert.match(report, /未加载完成的内容块 1 个/);
+  assert.match(report, /下载文件为空/);
+  assert.match(report, /非媒体内容/);
+  assert.doesNotMatch(await partial.file("原文.md").async("text"), /sign=test/);
+  expirations[0]();
+  const latest = await popup.sendMessage({ target: "worker", type: "status" });
+  assert.equal(latest.value.generation, 3);
+  assert.equal(latest.value.text, summary);
+  expirations.at(-1)();
+  assert.equal((await popup.sendMessage({ target: "worker", type: "status" })).value, null);
 });

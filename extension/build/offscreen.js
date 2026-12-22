@@ -2402,13 +2402,55 @@
   });
 
   // src/model.js
+  function blockId(block) {
+    const id = block?.id;
+    return typeof id === "string" || Number.isFinite(id) ? String(id).trim() : "";
+  }
+  function identity(block) {
+    const id = blockId(block);
+    if (!id) return block;
+    const item = mediaOf(block);
+    return item ? JSON.stringify([
+      id,
+      item.kind,
+      item.name,
+      item.token,
+      item.url,
+      item.source,
+      item.mime,
+      item.size,
+      item.blocked,
+      mediaUrls(block)
+    ]) : JSON.stringify([id]);
+  }
   function childrenOf(block) {
-    const regular = block?.children;
-    const synced = block?.synced_children ?? block?.innerBlockManager?.rootBlockModel?.children;
-    const children = Array.isArray(regular) ? regular.filter(Boolean) : [];
-    if (!Array.isArray(synced) || !synced.length) return children;
-    const regularIds = new Set(children.map((child) => child.id ?? child));
-    return children.concat(synced.filter((child) => child && !regularIds.has(child.id ?? child)));
+    const children = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const source of [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children]) {
+      if (!Array.isArray(source)) continue;
+      for (const child of source) {
+        if (!child) continue;
+        const key = identity(child);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        children.push(child);
+      }
+    }
+    return children;
+  }
+  function createAssetIds() {
+    const byIdentity = /* @__PURE__ */ new Map();
+    const used = /* @__PURE__ */ new Set();
+    return (block, path) => {
+      const key = identity(block);
+      if (byIdentity.has(key)) return byIdentity.get(key);
+      const base = blockId(block) || path;
+      let id = base;
+      for (let n = 1; used.has(id); n++) id = base + "@" + path + "-" + n;
+      byIdentity.set(key, id);
+      used.add(id);
+      return id;
+    };
   }
   function linkOf(value, base, depth = 0) {
     if (!value || depth > 4) return "";
@@ -2513,8 +2555,14 @@
   function blockReference(block) {
     return block.snapshot?.reference || reference(block.type, block.snapshot, null, block.zone_state?.all_text);
   }
+  function mediaUrls(block) {
+    const snap = block.snapshot || {};
+    const type = !block.type || block.type === "fallback" ? snap.type : block.type;
+    const data = snap[type] || snap.media || snap.file || snap.video || snap;
+    return [data.download_url, data.downloadUrl, data.url, data.src, data.play_url, data.origin_url].map((value) => plain(value) || linkOf(value)).filter(Boolean);
+  }
   function mediaOf(block) {
-    const type = block?.type;
+    const type = !block?.type || block.type === "fallback" ? block?.snapshot?.type : block.type;
     if (!["image", "file", "video", "audio", "media"].includes(type)) return null;
     const snap = block.snapshot || {};
     const data = snap[type] || snap.media || snap.file || snap.video || snap;
@@ -2524,8 +2572,8 @@
     const mime = plain(data.mimeType || data.mime_type || data.mime || data.content_type).split(";")[0].trim().toLowerCase();
     const video = type === "video" || mime.startsWith("video/") || /\.(?:mp4|mov|webm|avi|mkv|m4v|flv|m3u8|mpd)$/i.test(name);
     const kind = type === "image" ? "image" : video || type === "media" && !mime.startsWith("audio/") ? "video" : "file";
-    const id = String(block.id ?? data.token ?? "");
-    const url = plain(data.download_url) || plain(data.downloadUrl) || plain(data.url) || plain(data.src) || plain(data.play_url) || plain(data.origin_url) || linkOf(data.url);
+    const id = blockId(block);
+    const url = mediaUrls(block)[0] || "";
     return {
       id,
       kind,
@@ -2610,7 +2658,16 @@
     bypass_download: "\u8D85\u51FA\u6253\u5305\u9650\u989D\uFF0C\u5DF2\u5355\u72EC\u4E0B\u8F7D",
     download_interrupted: "\u4E0B\u8F7D\u4E2D\u65AD",
     download_failed: "\u4E0B\u8F7D\u5931\u8D25",
-    word_link: "Word \u4E2D\u4FDD\u7559\u94FE\u63A5"
+    word_link: "Word \u4E2D\u4FDD\u7559\u94FE\u63A5",
+    download_stalled: "\u4E0B\u8F7D\u8FDE\u7EED 2 \u5206\u949F\u65E0\u8FDB\u5C55\uFF0C\u5DF2\u53D6\u6D88",
+    download_paused: "\u4E0B\u8F7D\u6682\u505C\u8D85\u8FC7 2 \u5206\u949F\uFF0C\u5DF2\u53D6\u6D88",
+    download_cancelled: "\u4E0B\u8F7D\u5DF2\u53D6\u6D88",
+    download_unavailable: "\u65E0\u6CD5\u786E\u8BA4\u4E0B\u8F7D\u72B6\u6001\uFF0C\u5DF2\u53D6\u6D88",
+    cancel_timeout: "\u53D6\u6D88\u4E0B\u8F7D\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u6D4F\u89C8\u5668\u4E0B\u8F7D\u5217\u8868",
+    empty_download: "\u4E0B\u8F7D\u6587\u4EF6\u4E3A\u7A7A\u6216\u65E0\u6CD5\u786E\u8BA4\u5927\u5C0F",
+    invalid_download: "\u4E0B\u8F7D\u8FD4\u56DE\u9519\u8BEF\u9875\u9762\u6216\u975E\u5A92\u4F53\u5185\u5BB9",
+    pending_block: "\u5185\u5BB9\u672A\u52A0\u8F7D\u5B8C\u6210\uFF0C\u8BF7\u5237\u65B0\u539F\u6587\u91CD\u8BD5",
+    http_404: "\u8D44\u6E90\u672A\u627E\u5230\u6216\u5DF2\u5931\u6548\uFF08404\uFF09"
   };
   function reasonLabel(reason) {
     return Object.hasOwn(reasons, reason) ? reasons[reason] : /^http_\d+$/.test(reason) ? reason : "\u8D44\u6E90\u8BFB\u53D6\u5931\u8D25";
@@ -2619,17 +2676,29 @@
     const label = item.kind === "video" ? "\u89C6\u9891" : item.kind === "image" ? "\u56FE\u7247" : "\u9644\u4EF6";
     const title = label + " \xB7 " + item.name;
     const note = item.reason ? reasonLabel(item.reason) + (item.status === "bypass" ? " " + item.filename : "") : "";
-    return { title, note, url: linkOf(item.source || item.url) };
+    const url = item.status === "failed" ? item.documentLink : item.source || item.url;
+    return { title, note, url: linkOf(url) };
   }
   function assetFor(block, assets) {
     const item = mediaOf(block);
     if (!item) return null;
-    return assets.get(item.id) || { ...item, reason: item.source ? "" : "expired_or_empty" };
+    return assets.get(assets.keysByBlock?.get(block) ?? item.id) || { ...item, reason: item.source ? "" : "expired_or_empty" };
   }
-  function collect(root) {
+  function documentLink(pageUrl, block) {
+    if (!isNativeUrl(pageUrl)) return "";
+    const page = new URL(pageUrl);
+    if (!/^\/(wiki|docx)\//.test(page.pathname)) return "";
+    page.search = "";
+    page.hash = block.originalId ?? blockId(block);
+    return page.href;
+  }
+  function collect(model, keysByBlock) {
+    const { root, pageUrl } = model;
+    const assetId = createAssetIds();
     const queue2 = /* @__PURE__ */ new Map();
     const notices = [];
-    function visit(block) {
+    let pendingCount = root?.pending ? 1 : 0;
+    function visit(block, path) {
       const item = mediaOf(block);
       const ref = blockReference(block);
       const children = childrenOf(block);
@@ -2637,20 +2706,26 @@
       for (const op of block.zone_state?.content?.ops || []) {
         if (op.attributes?.missingTarget) notices.push({ name: op.insert || "@\u6587\u6863", reason: "missing_link", status: op.attributes.link ? "link" : "failed" });
       }
-      if (item) queue2.set(item.id, item);
-      else if (ref) {
+      if (block.pending) pendingCount++;
+      if (item) {
+        const id = assetId(block, path);
+        keysByBlock.set(block, id);
+        if (!queue2.has(id)) queue2.set(id, { ...item, id, documentLink: documentLink(pageUrl, block) });
+      } else if (ref) {
         let reason;
         if (ref.fallback || !ref.url) reason = "missing_link";
         else if (isStream(ref.url) || type === "stream_only") reason = "stream_only";
         else if (["iframe", "embed", "external_link"].includes(type)) reason = "external_embed";
         if (reason) notices.push({ name: ref.title || ref.label, reason, status: ref.url ? "link" : "failed" });
-      } else if (!knownText(type) && (!isContainer(type) || !children.length && type === "synced_reference")) {
+      } else if (!block.pending && !knownText(type) && (!isContainer(type) || !children.length && type === "synced_reference")) {
         notices.push({ name: type || "\u672A\u77E5\u5757", reason: "unsupported_block", status: "failed" });
       }
-      children.forEach(visit);
+      children.forEach((child, i) => visit(child, path + "-" + i));
     }
-    childrenOf(root).forEach(visit);
-    return { queue: Array.from(queue2.values()), notices };
+    childrenOf(root).forEach((child, i) => visit(child, "root-" + i));
+    if (Number.isSafeInteger(model.pendingCount) && model.pendingCount > 0) pendingCount = model.pendingCount;
+    if (pendingCount) notices.unshift({ name: "\u672A\u52A0\u8F7D\u5B8C\u6210\u7684\u5185\u5BB9\u5757 " + pendingCount + " \u4E2A", reason: "pending_block", status: "failed", count: pendingCount });
+    return { queue: Array.from(queue2.values()), notices, pendingCount };
   }
   function failure(item, reason) {
     const linkOnly = ["external_embed", "stream_only", "word_link", "unsupported_image"].includes(reason);
@@ -2669,8 +2744,9 @@
   }
   async function prepareAssets(model, { format = "markdown", open, read, bypass, progress = () => {
   }, limits = LIMITS }) {
-    const { queue: queue2, notices } = collect(model.root);
     const assets = /* @__PURE__ */ new Map();
+    assets.keysByBlock = /* @__PURE__ */ new WeakMap();
+    const { queue: queue2, notices, pendingCount } = collect(model, assets.keysByBlock);
     const names = /* @__PURE__ */ new Set();
     let total = 0;
     async function processOne(item) {
@@ -2683,15 +2759,21 @@
       const meta = await open(item.id, limit);
       if (!meta) return failure(item, "expired_or_empty");
       if (meta.reason && meta.reason !== "too_large") {
-        if (meta.reason === "stream_only" && linkOf(meta.url)) item.source = linkOf(meta.url);
+        if (meta.reason === "stream_only") item.source = linkOf(meta.url) || item.documentLink;
         return failure(item, meta.reason);
       }
       if (meta.reason === "too_large" || meta.size > limit || oversized) {
-        const url = meta.url || item.url;
+        const url = Object.hasOwn(meta, "url") ? meta.url : item.url;
         if (format !== "markdown" || item.kind === "image" || !isNativeUrl(url) || isStream(url)) return failure(item, "too_large");
         const filename = uniqueFilename({ ...item, url, mime: meta.mime || item.mime }, names);
         const actual = await bypass(url, filename);
-        return { ...item, reason: "bypass_download", status: "bypass", filename: actual || filename };
+        return {
+          ...item,
+          source: url === item.url ? item.source : item.documentLink || url,
+          reason: "bypass_download",
+          status: "bypass",
+          filename: actual || filename
+        };
       }
       if (!Number.isSafeInteger(meta.size) || meta.size <= 0) return failure(item, "expired_or_empty");
       const bytes = await read(item.id, meta.size);
@@ -2716,8 +2798,8 @@
     }
     const counts = { image: 0, video: 0, file: 0, bypass: 0, link: 0, failed: 0 };
     for (const item of assets.values()) if (item.status === "packed") counts[item.kind]++;
-    for (const { status } of notices) counts[status]++;
-    return { assets, notices, counts };
+    for (const { status, count = 1 } of notices) counts[status] += count;
+    return { assets, notices, counts, pendingCount };
   }
 
   // src/archive.js
@@ -2788,10 +2870,12 @@
   function renderMarkdown(model, assets = /* @__PURE__ */ new Map()) {
     const parts = [];
     function visit(block) {
+      if (block.pending) parts.push("\uFF08\u6B64\u5904\u5185\u5BB9\u672A\u52A0\u8F7D\u5B8C\u6210\uFF0C\u8BF7\u67E5\u770B\u539F\u6587\uFF09");
       const result = renderBlock(block, assets);
       if (result) parts.push(result);
       childrenOf(block).forEach(visit);
     }
+    if (model.root?.pending) parts.push("\uFF08\u6587\u6863\u672A\u52A0\u8F7D\u5B8C\u6210\uFF0C\u8BF7\u67E5\u770B\u539F\u6587\uFF09");
     childrenOf(model.root).forEach(visit);
     return parts.length ? parts.join("\n\n") + "\n" : "";
   }
@@ -21855,6 +21939,7 @@
   async function renderWord(documentModel, imageAssets = []) {
     const assetsById = imageAssets instanceof Map ? imageAssets : new Map(imageAssets.filter((asset) => asset?.id && asset?.base64).map((asset) => [String(asset.id), asset]));
     const children = renderBlocks(childrenOf(documentModel?.root), assetsById);
+    if (documentModel?.root?.pending) children.unshift(new Paragraph("\uFF08\u6587\u6863\u672A\u52A0\u8F7D\u5B8C\u6210\uFF0C\u8BF7\u67E5\u770B\u539F\u6587\uFF09"));
     if (!children.length) throw new Error("\u6CA1\u6709\u53EF\u5BFC\u51FA\u7684\u6B63\u6587\uFF0C\u8BF7\u786E\u8BA4\u6587\u6863\u5DF2\u52A0\u8F7D\u3002");
     const document2 = new File({
       creator: "Feishu Markdown Exporter",
@@ -21865,7 +21950,11 @@
     return new Blob([blob], { type: WORD_MIME });
   }
   function renderBlocks(blocks, assetsById) {
-    return blocks.flatMap((block) => renderBlock2(block, assetsById));
+    return blocks.flatMap((block) => {
+      const paragraphs = renderBlock2(block, assetsById);
+      if (block.pending) paragraphs.unshift(new Paragraph("\uFF08\u6B64\u5904\u5185\u5BB9\u672A\u52A0\u8F7D\u5B8C\u6210\uFF0C\u8BF7\u67E5\u770B\u539F\u6587\uFF09"));
+      return paragraphs;
+    });
   }
   function renderBlock2(block, assetsById) {
     const type = String(block?.type ?? "");
@@ -21974,24 +22063,87 @@
   }
 
   // src/download.js
-  async function downloadFile(url, filename, rpc2, wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
-    const id = await rpc2("download", { url, filename });
-    if (!Number.isInteger(id)) throw new Error("download_failed");
-    for (let round = 0; ; round++) {
-      const result = await rpc2("search", { id });
-      if (!result || result.state === "interrupted") throw new Error("download_interrupted");
-      if (result.state === "complete") {
-        if (/^text\/html/i.test(result.mime)) throw new Error("expired_or_empty");
-        return result.filename || filename;
-      }
-      await wait(Math.min(250 + round * 100, 2e3));
+  var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  var STALL_MS = 12e4;
+  var SEARCH_RETRIES = 3;
+  async function query(rpc2, type, id) {
+    let timeout;
+    try {
+      return await Promise.race([
+        rpc2(type, { id }),
+        new Promise((resolve) => {
+          timeout = setTimeout(() => resolve(null), 5e3);
+        })
+      ]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
     }
   }
-  async function saveBlob(blob, filename, rpc2) {
+  function terminal(item) {
+    return ["complete", "interrupted", "cancelled", "canceled"].includes(item?.state);
+  }
+  async function cancelAndSettle(id, rpc2, wait, reason) {
+    await query(rpc2, "cancel", id);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const result = await query(rpc2, "search", id);
+      if (result?.state === "complete") return result;
+      if (terminal(result)) throw new Error(reason);
+      await wait(1e3);
+    }
+    throw new Error("cancel_timeout");
+  }
+  async function track(id, rpc2, wait, onProgress) {
+    let failures = 0, highWater = -1, idle = 0, lastProgress = Date.now();
+    for (let round = 0; ; round++) {
+      const item = await query(rpc2, "search", id);
+      if (terminal(item)) return item;
+      if (!item) {
+        if (++failures > SEARCH_RETRIES) return cancelAndSettle(id, rpc2, wait, "download_unavailable");
+      } else {
+        failures = 0;
+        if (item.bytesReceived > highWater) {
+          highWater = item.bytesReceived;
+          lastProgress = Date.now();
+          idle = 0;
+        }
+        try {
+          onProgress?.(item);
+        } catch {
+        }
+      }
+      if (Math.max(idle, Date.now() - lastProgress) >= STALL_MS) {
+        return cancelAndSettle(id, rpc2, wait, item?.paused ? "download_paused" : "download_stalled");
+      }
+      const delay = Math.min(250 + round * 100, 2e3);
+      await wait(delay);
+      idle += delay;
+    }
+  }
+  async function downloadFile(url, filename, rpc2, wait = sleep, onProgress) {
+    const id = await rpc2("download", { url, filename });
+    if (!Number.isInteger(id)) throw new Error("download_failed");
+    const result = await track(id, rpc2, wait, onProgress);
+    if (result.state !== "complete") {
+      const cancelled = result.error === "USER_CANCELED" || result.state.startsWith("cancel");
+      throw new Error(cancelled ? "download_cancelled" : "download_interrupted");
+    }
+    if (!url.startsWith("blob:")) {
+      const { bytesReceived, fileSize, mime } = result;
+      if (!(bytesReceived > 0 || fileSize > 0) || bytesReceived === 0 || fileSize === 0) throw new Error("empty_download");
+      const type = (mime || "").split(";")[0].trim().toLowerCase();
+      if (/^(?:text\/(?:html|json)|application\/(?:xhtml\+xml|(?:[^/]+\+)?json))$/.test(type) || /\.(mp4|webm|mov|avi|mkv|m4v)$/i.test(filename) && type.startsWith("text/")) {
+        throw new Error("invalid_download");
+      }
+    }
+    return result.filename || filename;
+  }
+  async function saveBlob(blob, filename, rpc2, wait, onProgress) {
     if (!blob?.size) throw new Error("\u6CA1\u6709\u53EF\u4FDD\u5B58\u7684\u5185\u5BB9\u3002");
     const url = URL.createObjectURL(blob);
     try {
-      return await downloadFile(url, filename, rpc2);
+      return await downloadFile(url, filename, rpc2, wait, onProgress);
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -22011,6 +22163,7 @@
   // src/offscreen.js
   var state;
   var expiry;
+  var generation = 0;
   async function rpc(type, params) {
     const result = await chrome.runtime.sendMessage({ target: "worker", type, ...params });
     if (!result || result.error) throw new Error(result?.error || "\u6269\u5C55\u8FDE\u63A5\u5DF2\u65AD\u5F00\u3002");
@@ -22019,6 +22172,10 @@
   async function run({ tabId, pageUrl, format }) {
     const progress = (text) => {
       state.text = text;
+    };
+    const observe = (name2) => ({ paused, bytesReceived = 0, totalBytes }) => {
+      const percent = totalBytes > 0 ? Math.min(100, Math.floor(bytesReceived / totalBytes * 100)) + "%" : (bytesReceived / 1048576).toFixed(1) + " MiB";
+      progress((paused ? "\u4E0B\u8F7D\u5DF2\u6682\u505C\uFF0C\u8FDE\u7EED 2 \u5206\u949F\u65E0\u8FDB\u5C55\u5C06\u53D6\u6D88" : "\u6B63\u5728\u4FDD\u5B58") + " \xB7 " + name2 + " \xB7 " + percent);
     };
     const word = format === "word";
     const documentId = await rpc("page", { tabId, pageUrl, action: "inject" });
@@ -22033,7 +22190,7 @@
         read: (_, size) => readChunks(size, (offset) => page("chunk", offset)),
         bypass: (url, filename2) => {
           progress("\u6B63\u5728\u5355\u72EC\u4E0B\u8F7D " + filename2);
-          return downloadFile(url, filename2, rpc);
+          return downloadFile(url, filename2, rpc, void 0, observe(filename2));
         }
       });
     } finally {
@@ -22044,26 +22201,31 @@
     const blob = word ? await renderWord(model, prepared.assets) : await buildArchive(model, prepared);
     prepared.assets.clear();
     progress("\u6B63\u5728\u7B49\u5F85\u6D4F\u89C8\u5668\u4FDD\u5B58\u6587\u4EF6\u2026");
-    const filename = await saveBlob(blob, sanitizeFilename(model.title) + (word ? ".docx" : ".zip"), rpc);
+    const name = sanitizeFilename(model.title) + (word ? ".docx" : ".zip");
+    const filename = await saveBlob(blob, name, rpc, void 0, observe(name));
     const { image, video, file, bypass, link: link2, failed } = prepared.counts;
-    const reasons2 = [...new Set(prepared.notices.map(({ reason }) => reasonLabel(reason)))].slice(0, 3);
+    const details = [...new Set(prepared.notices.map(({ reason }) => reasonLabel(reason)))].slice(0, 3);
     const packed = word ? `\u5185\u5D4C\u56FE\u7247 ${image}` : `\u5DF2\u6253\u5305\u56FE\u7247 ${image}\u3001\u89C6\u9891 ${video}\u3001\u9644\u4EF6 ${file}`;
     return `\u5DF2\u4FDD\u5B58 ${filename}
-${packed}\uFF0C\u5355\u72EC\u4E0B\u8F7D ${bypass}\uFF0C\u4EC5\u7559\u94FE\u63A5 ${link2}\uFF0C\u5931\u8D25 ${failed}\u3002` + (reasons2.length ? "\n" + reasons2.join("\u3001") + (word ? "" : "\u3002\u8BE6\u89C1 _export-report.md") : "");
+${packed}\uFF0C\u5355\u72EC\u4E0B\u8F7D ${bypass}\uFF0C\u4EC5\u7559\u94FE\u63A5 ${link2}\uFF0C\u5931\u8D25 ${failed}\u3002` + (prepared.pendingCount ? "\n\u672A\u52A0\u8F7D\u5B8C\u6210\u7684\u5185\u5BB9\u5757 " + prepared.pendingCount + " \u4E2A\uFF0C\u8BF7\u5237\u65B0\u539F\u6587\u91CD\u8BD5\u3002" : "") + (details.length ? "\n" + details.join("\u3001") + (word ? "" : "\u3002\u8BE6\u89C1 _export-report.md") : "");
   }
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (message.target !== "offscreen" || sender.id !== chrome.runtime.id) return;
     if (message.type === "run" && !state?.running) {
       clearTimeout(expiry);
-      state = { running: true, text: "\u6B63\u5728\u8BFB\u53D6\u6587\u6863\uFF0C\u8BF7\u4FDD\u6301\u539F\u9875\u9762\u6253\u5F00\u2026" };
+      const job = { generation: ++generation, running: true, text: "\u6B63\u5728\u8BFB\u53D6\u6587\u6863\uFF0C\u8BF7\u4FDD\u6301\u539F\u9875\u9762\u6253\u5F00\u2026" };
+      state = job;
       run(message).then((text) => {
-        state = { running: false, text };
+        job.text = text;
       }, (error) => {
-        const detail = ["download_failed", "download_interrupted", "expired_or_empty"].includes(error.message) ? reasonLabel(error.message) : error.message;
-        state = { running: false, text: "\u5BFC\u51FA\u5931\u8D25\uFF0C" + detail };
+        const detail = Object.hasOwn(reasons, error.message) ? reasonLabel(error.message) : error.message;
+        job.text = "\u5BFC\u51FA\u5931\u8D25\uFF0C" + detail;
       }).finally(() => {
-        expiry = setTimeout(() => rpc("dispose").catch(() => {
-        }), 18e4);
+        job.running = false;
+        expiry = setTimeout(() => {
+          if (state === job) rpc("dispose", { generation: job.generation }).catch(() => {
+          });
+        }, 18e4);
       });
     }
     respond(state ?? null);

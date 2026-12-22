@@ -1,8 +1,19 @@
-import { childrenOf, inlinePiece, isContainer, isNativeUrl, isStream, knownText, linkOf, mediaOf, plain, reference } from "./model.js";
+import { blockId, childrenOf, createAssetIds, inlinePiece, isContainer, isNativeUrl, isStream, knownText, linkOf, mediaOf, mediaUrls, plain, reference } from "./model.js";
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const baseUrl = () => globalThis.location?.href;
 const MAX_CHUNK = 768 * 1024;
+export const MAX_MODEL_BYTES = 16 * 1024 * 1024;
+
+export function checkedModel(model) {
+  const json = JSON.stringify(model);
+  // One UTF-16 code unit needs at most three UTF-8 bytes. Skip the extra
+  // allocation for small trees but still count multibyte text near the limit.
+  if (json.length > MAX_MODEL_BYTES || (json.length * 3 > MAX_MODEL_BYTES && new Blob([json]).size > MAX_MODEL_BYTES)) {
+    throw new Error("文档数据超过 16 MiB 传输上限，请拆分文档后重试。");
+  }
+  return model;
+}
 const allowed = (obj) => !obj?.disableDownload && !obj?.disable_download &&
   ![obj?.canDownload, obj?.can_download, obj?.downloadable, obj?.permissions?.download, obj?.permission?.can_download].includes(false);
 
@@ -60,30 +71,64 @@ function snapshotFor(block, type, id, element) {
     const rows = Array.isArray(snap.rows) ? snap.rows.map((row) => Array.isArray(row) ? row.map((cell) => plain(cell?.text) || String(cell ?? "")) : []) : [];
     return { type, rows };
   }
-  if (type === "ordered") return { type, seq: snap.seq ?? "" };
+  if (type === "ordered") {
+    const seq = snap.seq;
+    return { type, seq: Number.isFinite(seq) || (typeof seq === "string" && seq.length <= 64) ? seq : "" };
+  }
   if (type === "todo") return { type, done: Boolean(snap.done) };
   if (type === "code") return { type, language: plain(snap.language) };
   return { type };
 }
 
-export function normalizeBlock(block, index = new Map(), path = "root", ancestors = new Set()) {
-  if (!block || ancestors.has(block)) return null;
-  ancestors.add(block);
-  const id = String(block.id ?? path);
-  let type = block.type || block.snapshot?.type || "unknown";
-  if (type === "fallback") type = block.snapshot?.type || type;
-  const element = knownText(type) || isContainer(type) ? null : elementFor(block.id);
-  if (["unknown", "fallback", "embed", "media"].includes(type) && (element?.matches?.("video") || element?.querySelector("video"))) type = "video";
-  if (["unknown", "fallback", "embed"].includes(type) && element?.querySelector("iframe")) type = "iframe";
-  const normalized = {
-    id, type,
-    zone_state: { all_text: plain(block.zoneState?.allText), content: { ops: simplifyOps(block.zoneState?.content?.ops, id) } },
-    snapshot: snapshotFor(block, type, id, element),
-    children: childrenOf(block).map((child, i) => normalizeBlock(child, index, path + "-" + i, ancestors)).filter(Boolean),
-  };
-  ancestors.delete(block);
-  if (mediaOf(normalized)) index.set(id, { block, normalized });
-  return normalized;
+export function normalizeBlock(block, index = new Map(), pending = new Set(pendingBlocks(block))) {
+  const assetId = createAssetIds();
+  const ancestors = new Set();
+  const root = visit(block, "root");
+  // An ID-based DOM query cannot distinguish two different attachments
+  // sharing a block ID. Only their own snapshots/managers are safe to use.
+  const first = new Map();
+  for (const entry of index.values()) {
+    const id = blockId(entry.block);
+    if (!id) continue;
+    if (first.has(id)) {
+      first.get(id).ambiguous = true;
+      entry.ambiguous = true;
+    } else first.set(id, entry);
+  }
+  for (const { block, normalized, ambiguous } of index.values()) {
+    if (!ambiguous) continue;
+    const blocked = normalized.snapshot[normalized.type].blocked;
+    normalized.snapshot = snapshotFor(block, normalized.type, blockId(block), null);
+    normalized.snapshot[normalized.type].blocked ||= blocked;
+  }
+  return root;
+
+  function visit(block, path) {
+    if (!block || ancestors.has(block)) return null;
+    ancestors.add(block);
+    const originalId = blockId(block);
+    const id = originalId || path;
+    let type = plain(block.type) || plain(block.snapshot?.type) || "unknown";
+    if (type === "fallback") type = plain(block.snapshot?.type) || type;
+    const element = knownText(type) || isContainer(type) ? null : elementFor(block.id);
+    if (["unknown", "fallback", "embed", "media"].includes(type) && (element?.matches?.("video") || element?.querySelector("video"))) type = "video";
+    if (["unknown", "fallback", "embed"].includes(type) && element?.querySelector("iframe")) type = "iframe";
+    const normalized = {
+      id, type,
+      zone_state: { all_text: plain(block.zoneState?.allText), content: { ops: simplifyOps(block.zoneState?.content?.ops, id) } },
+      snapshot: snapshotFor(block, type, id, element),
+      children: [],
+    };
+    if (pending.has(block)) normalized.pending = true;
+    if (mediaOf(normalized)) {
+      normalized.id = assetId(mediaOf(block) ? block : normalized, path);
+      if (normalized.id !== originalId) normalized.originalId = originalId;
+      if (!index.has(normalized.id)) index.set(normalized.id, { block, normalized });
+    }
+    normalized.children = childrenOf(block).map((child, i) => visit(child, path + "-" + i)).filter(Boolean);
+    ancestors.delete(block);
+    return normalized;
+  }
 }
 
 export function getRoot(page = window) {
@@ -96,15 +141,18 @@ function pendingBlocks(root) {
   const pending = [];
   const seen = new Set();
   function visit(block) {
-    if (seen.has(block)) return;
+    if (!block || seen.has(block)) return;
     seen.add(block);
     const snap = block.snapshot;
-    if (snap?.type === "pending" || block.type === "pending" ||
-      (block.type === "synced_reference" && !block.isAllDataReady && !childrenOf(block).length) ||
-      (["image", "video", "media"].includes(block.type) && !snap?.[block.type]?.token && !snap?.[block.type]?.url && !domSource(elementFor(block.id), block.type))) {
+    const children = childrenOf(block);
+    const media = mediaOf(block);
+    if ([block.type, snap?.type, snap?.text?.type, snap?.content?.type, block.zoneState?.content?.type].includes("pending") ||
+      block.isAllDataReady === false ||
+      (block.type === "synced_reference" && !block.isAllDataReady && !children.length) ||
+      (media && ["image", "video", "media"].includes(block.type) && !media.token && !media.url && !domSource(elementFor(block.id), block.type))) {
       pending.push(block);
     }
-    childrenOf(block).forEach(visit);
+    children.forEach(visit);
   }
   visit(root);
   return pending;
@@ -123,7 +171,7 @@ async function loadBlocks() {
       if (element) element.scrollIntoView({ block: "center", behavior: "instant" });
       else if (container) container.scrollTo({ top: container.scrollHeight * ((round % 5) + 1) / 5, behavior: "instant" });
       await pause(300);
-      if (round >= 4 && pending.every((block) => ["image", "video", "media"].includes(block.type))) break;
+      if (round >= 4 && pending.every((block) => ["image", "video", "media"].includes(block.type) && block.snapshot?.type !== "pending")) break;
     }
   } finally {
     if (container && start !== undefined) container.scrollTop = start;
@@ -137,19 +185,20 @@ function managerSource(block, item) {
     const timer = setTimeout(() => item.url ? resolve("") : reject(new Error("timeout")), 6000);
     const finish = (result) => {
       clearTimeout(timer);
-      if (!allowed(result) || result?.status === 403) return reject(new Error("403_forbidden"));
+      const status = Number(result?.status ?? result?.response?.status ?? result?.code);
+      if (!allowed(result) || status === 403 || status === 401 || /\b40[13]\b/.test(result?.message || "")) return reject(new Error("403_forbidden"));
       resolve(plain(result?.downloadUrl || result?.download_url || result?.src || result?.url || result));
     };
     try {
       if (typeof manager.getDownloadUrl === "function" && item.kind !== "image") {
-        Promise.resolve(manager.getDownloadUrl(item.token)).then(finish, (error) => finish({ status: error?.status }));
+        Promise.resolve(manager.getDownloadUrl(item.token)).then(finish, finish);
         return;
       }
       const request = manager.fetch({ token: item.token, isHD: true, fuzzy: false }, {}, finish);
-      if (request?.then) request.then((result) => { if (result) finish(result); }, (error) => finish({ status: error?.status }));
-      else if (typeof request === "string" || request?.src || request?.url) finish(request);
-    } catch {
-      finish(null);
+      if (request?.then) request.then((result) => { if (result) finish(result); }, finish);
+      else if (typeof request === "string" || request?.src || request?.url || request?.status || !allowed(request)) finish(request);
+    } catch (error) {
+      finish(error);
     }
   });
 }
@@ -185,7 +234,8 @@ export async function readResource(url, limit, kind) {
     return new Blob(parts, { type: mime });
   } catch (error) {
     if (controller.signal.aborted || error.name === "AbortError") fail("timeout");
-    if (error instanceof TypeError) fail("cors_blocked");
+    if (error.status === 403 || error.status === 401) fail("403_forbidden");
+    if (error instanceof TypeError || error.name === "TypeError" || error.name === "NetworkError" || /network|failed to fetch/i.test(error.message)) fail("cors_blocked");
     throw error;
   } finally {
     clearTimeout(timer);
@@ -193,8 +243,64 @@ export async function readResource(url, limit, kind) {
   }
 }
 
+// Try each distinct, page-provided source once. Never invent a download
+// endpoint from a token or retry a denial against a different source.
+async function resolveResource({ block, normalized, ambiguous }, item, limit) {
+  const managerFirst = item.kind === "image" || !isNativeUrl(item.url);
+  const manager = () => managerSource(block, item);
+  const sources = [
+    ...(managerFirst ? [manager] : []), item.url,
+    ...mediaUrls({ type: normalized.type, snapshot: block.snapshot }),
+    () => ambiguous ? "" : domSource(elementFor(block.id), normalized.type),
+    ...(!managerFirst ? [manager] : []),
+  ];
+  const tried = new Set();
+  let failure;
+  let oversized = item.size > limit || limit <= 0;
+  for (const source of sources) {
+    let value;
+    try {
+      value = typeof source === "function" ? await source() : source;
+    } catch (error) {
+      if (error.message === "403_forbidden") return { reason: error.message };
+      failure ??= { reason: error.message || "expired_or_empty" };
+      continue;
+    }
+    if (!value) continue;
+    const url = isNativeUrl(value, baseUrl()) ? value : linkOf(value, baseUrl());
+    if (!isNativeUrl(url, baseUrl())) {
+      failure ??= { reason: "external_embed" };
+      continue;
+    }
+    if (tried.has(url)) continue;
+    tried.add(url);
+    if (isStream(url, item.mime)) return { reason: "stream_only", url };
+    const direct = /^https?:/i.test(url);
+    if (oversized) {
+      if (direct) return { reason: "too_large", url, mime: failure?.mime };
+      failure = { reason: "too_large", url: null };
+      continue;
+    }
+    try {
+      return { blob: await readResource(url, limit, item.kind) };
+    } catch (error) {
+      const reason = error.message;
+      if (reason === "stream_only") return { reason, url: linkOf(url) };
+      if (reason === "too_large") {
+        if (direct) return { reason, url, mime: error.mime };
+        oversized = true;
+        failure = { reason, url: null, mime: error.mime };
+        continue;
+      }
+      if (!/^(http_404|http_410|http_5\d\d|expired_or_empty|invalid_image|timeout|cors_blocked)$/.test(reason)) return { reason };
+      failure = { reason: !direct && item.kind === "video" && reason === "cors_blocked" ? "stream_only" : reason };
+    }
+  }
+  return failure || { reason: "expired_or_empty" };
+}
+
 // Hold one bounded Blob in the page. executeScript results must be JSON-safe.
-function createSession() {
+export function createSession() {
   const index = new Map();
   let held;
   let expiry;
@@ -208,10 +314,11 @@ function createSession() {
       const root = getRoot();
       if (!allowed(root) || !allowed(root.snapshot)) fail("当前文档禁止下载。");
       index.clear();
-      return {
+      const pending = new Set(pendingBlocks(root));
+      return checkedModel({
         title: plain(root.zoneState?.allText || document.title || "untitled").trim(),
-        root: normalizeBlock(root, index), pageUrl: baseUrl(),
-      };
+        root: normalizeBlock(root, index, pending), pendingCount: pending.size, pageUrl: baseUrl(),
+      });
     },
     async open(id, limit) {
       release();
@@ -222,22 +329,11 @@ function createSession() {
       const root = getRoot();
       if (item.blocked || !allowed(root) || !allowed(root.snapshot) || !allowed(block) ||
         !allowed(block.snapshot) || !allowed(block.snapshot?.[normalized.type])) return { reason: "403_forbidden" };
-      const managed = item.kind !== "image" && isNativeUrl(item.url) ? "" : await managerSource(block, item);
-      const candidates = [managed, item.url, domSource(elementFor(block.id), normalized.type)]
-        .filter(Boolean).map((value) => isNativeUrl(value, baseUrl()) ? value : linkOf(value, baseUrl()));
-      const url = candidates.find((value) => isNativeUrl(value, baseUrl()));
-      if (!url) return { reason: candidates.length ? "external_embed" : "expired_or_empty" };
-      if (isStream(url, item.mime)) return { reason: "stream_only", url };
-      const direct = candidates.find((value) => /^https?:/i.test(value) && isNativeUrl(value) && !isStream(value));
-      if (item.size > limit || limit <= 0) return { reason: "too_large", url: direct };
-      try {
-        held = await readResource(url, limit, item.kind);
-        expiry = setTimeout(release, 90000);
-        return { size: held.size, mime: held.type };
-      } catch (error) {
-        const reason = url.startsWith("blob:") && item.kind === "video" && error.message === "cors_blocked" ? "stream_only" : error.message;
-        return { reason, mime: error.mime, url: reason === "stream_only" ? linkOf(url) : direct };
-      }
+      const result = await resolveResource(entry, item, limit);
+      if (!result.blob) return result;
+      held = result.blob;
+      expiry = setTimeout(release, 90000);
+      return { size: held.size, mime: held.type };
     },
     async chunk(offset) {
       if (!held || !Number.isSafeInteger(offset) || offset < 0 || offset >= held.size) fail("expired_or_empty");

@@ -1,12 +1,49 @@
 // Both the page extractor and the renderers use the same order and identity rules.
+export function blockId(block) {
+  const id = block?.id;
+  return typeof id === "string" || Number.isFinite(id) ? String(id).trim() : "";
+}
+
+function identity(block) {
+  const id = blockId(block);
+  if (!id) return block;
+  const item = mediaOf(block);
+  // A reused block ID is not evidence that two different files are identical.
+  return item ? JSON.stringify([id, item.kind, item.name, item.token, item.url, item.source,
+    item.mime, item.size, item.blocked, mediaUrls(block)]) : JSON.stringify([id]);
+}
+
 export function childrenOf(block) {
-  const regular = block?.children;
-  const synced = block?.synced_children ?? block?.innerBlockManager?.rootBlockModel?.children;
-  const children = Array.isArray(regular) ? regular.filter(Boolean) : [];
-  if (!Array.isArray(synced) || !synced.length) return children;
-  // Suppress overlap only across sources. A repeated occurrence still needs its own rendered link.
-  const regularIds = new Set(children.map((child) => child.id ?? child));
-  return children.concat(synced.filter((child) => child && !regularIds.has(child.id ?? child)));
+  const children = [];
+  const seen = new Set();
+  for (const source of [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children]) {
+    if (!Array.isArray(source)) continue;
+    for (const child of source) {
+      if (!child) continue;
+      const key = identity(child);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      children.push(child);
+    }
+  }
+  return children;
+}
+
+// One registry per tree, shared by all descendants. A real ID may also look
+// exactly like a synthetic path, so reserve both in the same namespace.
+export function createAssetIds() {
+  const byIdentity = new Map();
+  const used = new Set();
+  return (block, path) => {
+    const key = identity(block);
+    if (byIdentity.has(key)) return byIdentity.get(key);
+    const base = blockId(block) || path;
+    let id = base;
+    for (let n = 1; used.has(id); n++) id = base + "@" + path + "-" + n;
+    byIdentity.set(key, id);
+    used.add(id);
+    return id;
+  };
 }
 
 export function linkOf(value, base, depth = 0) {
@@ -98,8 +135,16 @@ export function blockReference(block) {
   return block.snapshot?.reference || reference(block.type, block.snapshot, null, block.zone_state?.all_text);
 }
 
+export function mediaUrls(block) {
+  const snap = block.snapshot || {};
+  const type = !block.type || block.type === "fallback" ? snap.type : block.type;
+  const data = snap[type] || snap.media || snap.file || snap.video || snap;
+  return [data.download_url, data.downloadUrl, data.url, data.src, data.play_url, data.origin_url]
+    .map((value) => plain(value) || linkOf(value)).filter(Boolean);
+}
+
 export function mediaOf(block) {
-  const type = block?.type;
+  const type = !block?.type || block.type === "fallback" ? block?.snapshot?.type : block.type;
   if (!["image", "file", "video", "audio", "media"].includes(type)) return null;
   const snap = block.snapshot || {};
   const data = snap[type] || snap.media || snap.file || snap.video || snap;
@@ -109,9 +154,8 @@ export function mediaOf(block) {
   const mime = plain(data.mimeType || data.mime_type || data.mime || data.content_type).split(";")[0].trim().toLowerCase();
   const video = type === "video" || mime.startsWith("video/") || /\.(?:mp4|mov|webm|avi|mkv|m4v|flv|m3u8|mpd)$/i.test(name);
   const kind = type === "image" ? "image" : video || (type === "media" && !mime.startsWith("audio/")) ? "video" : "file";
-  const id = String(block.id ?? data.token ?? "");
-  const url = plain(data.download_url) || plain(data.downloadUrl) || plain(data.url) || plain(data.src) ||
-    plain(data.play_url) || plain(data.origin_url) || linkOf(data.url);
+  const id = blockId(block);
+  const url = mediaUrls(block)[0] || "";
   return {
     id, kind, name: name || (kind === "image" ? "图片" : kind === "video" ? "视频" : "附件"),
     mime, size: Math.max(0, Number(data.size ?? data.file_size ?? data.fileSize) || 0),

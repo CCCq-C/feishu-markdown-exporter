@@ -1,12 +1,54 @@
 (() => {
   // src/model.js
+  function blockId(block) {
+    const id = block?.id;
+    return typeof id === "string" || Number.isFinite(id) ? String(id).trim() : "";
+  }
+  function identity(block) {
+    const id = blockId(block);
+    if (!id) return block;
+    const item = mediaOf(block);
+    return item ? JSON.stringify([
+      id,
+      item.kind,
+      item.name,
+      item.token,
+      item.url,
+      item.source,
+      item.mime,
+      item.size,
+      item.blocked,
+      mediaUrls(block)
+    ]) : JSON.stringify([id]);
+  }
   function childrenOf(block) {
-    const regular = block?.children;
-    const synced = block?.synced_children ?? block?.innerBlockManager?.rootBlockModel?.children;
-    const children = Array.isArray(regular) ? regular.filter(Boolean) : [];
-    if (!Array.isArray(synced) || !synced.length) return children;
-    const regularIds = new Set(children.map((child) => child.id ?? child));
-    return children.concat(synced.filter((child) => child && !regularIds.has(child.id ?? child)));
+    const children = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const source of [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children]) {
+      if (!Array.isArray(source)) continue;
+      for (const child of source) {
+        if (!child) continue;
+        const key = identity(child);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        children.push(child);
+      }
+    }
+    return children;
+  }
+  function createAssetIds() {
+    const byIdentity = /* @__PURE__ */ new Map();
+    const used = /* @__PURE__ */ new Set();
+    return (block, path) => {
+      const key = identity(block);
+      if (byIdentity.has(key)) return byIdentity.get(key);
+      const base = blockId(block) || path;
+      let id = base;
+      for (let n = 1; used.has(id); n++) id = base + "@" + path + "-" + n;
+      byIdentity.set(key, id);
+      used.add(id);
+      return id;
+    };
   }
   function linkOf(value, base, depth = 0) {
     if (!value || depth > 4) return "";
@@ -108,8 +150,14 @@
     const name = ref?.title || text || (mention ? "\u6587\u6863" : "");
     return { text: mention ? "@" + name.replace(/^@/, "") : name || link, link, attributes };
   }
+  function mediaUrls(block) {
+    const snap = block.snapshot || {};
+    const type = !block.type || block.type === "fallback" ? snap.type : block.type;
+    const data = snap[type] || snap.media || snap.file || snap.video || snap;
+    return [data.download_url, data.downloadUrl, data.url, data.src, data.play_url, data.origin_url].map((value) => plain(value) || linkOf(value)).filter(Boolean);
+  }
   function mediaOf(block) {
-    const type = block?.type;
+    const type = !block?.type || block.type === "fallback" ? block?.snapshot?.type : block.type;
     if (!["image", "file", "video", "audio", "media"].includes(type)) return null;
     const snap = block.snapshot || {};
     const data = snap[type] || snap.media || snap.file || snap.video || snap;
@@ -119,8 +167,8 @@
     const mime = plain(data.mimeType || data.mime_type || data.mime || data.content_type).split(";")[0].trim().toLowerCase();
     const video = type === "video" || mime.startsWith("video/") || /\.(?:mp4|mov|webm|avi|mkv|m4v|flv|m3u8|mpd)$/i.test(name);
     const kind = type === "image" ? "image" : video || type === "media" && !mime.startsWith("audio/") ? "video" : "file";
-    const id = String(block.id ?? data.token ?? "");
-    const url = plain(data.download_url) || plain(data.downloadUrl) || plain(data.url) || plain(data.src) || plain(data.play_url) || plain(data.origin_url) || linkOf(data.url);
+    const id = blockId(block);
+    const url = mediaUrls(block)[0] || "";
     return {
       id,
       kind,
@@ -144,6 +192,14 @@
   var pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   var baseUrl = () => globalThis.location?.href;
   var MAX_CHUNK = 768 * 1024;
+  var MAX_MODEL_BYTES = 16 * 1024 * 1024;
+  function checkedModel(model) {
+    const json = JSON.stringify(model);
+    if (json.length > MAX_MODEL_BYTES || json.length * 3 > MAX_MODEL_BYTES && new Blob([json]).size > MAX_MODEL_BYTES) {
+      throw new Error("\u6587\u6863\u6570\u636E\u8D85\u8FC7 16 MiB \u4F20\u8F93\u4E0A\u9650\uFF0C\u8BF7\u62C6\u5206\u6587\u6863\u540E\u91CD\u8BD5\u3002");
+    }
+    return model;
+  }
   var allowed = (obj) => !obj?.disableDownload && !obj?.disable_download && ![obj?.canDownload, obj?.can_download, obj?.downloadable, obj?.permissions?.download, obj?.permission?.can_download].includes(false);
   function simplifyOps(ops, id) {
     return (Array.isArray(ops) ? ops : []).map((op) => {
@@ -200,30 +256,61 @@
       const rows = Array.isArray(snap.rows) ? snap.rows.map((row) => Array.isArray(row) ? row.map((cell) => plain(cell?.text) || String(cell ?? "")) : []) : [];
       return { type, rows };
     }
-    if (type === "ordered") return { type, seq: snap.seq ?? "" };
+    if (type === "ordered") {
+      const seq = snap.seq;
+      return { type, seq: Number.isFinite(seq) || typeof seq === "string" && seq.length <= 64 ? seq : "" };
+    }
     if (type === "todo") return { type, done: Boolean(snap.done) };
     if (type === "code") return { type, language: plain(snap.language) };
     return { type };
   }
-  function normalizeBlock(block, index = /* @__PURE__ */ new Map(), path = "root", ancestors = /* @__PURE__ */ new Set()) {
-    if (!block || ancestors.has(block)) return null;
-    ancestors.add(block);
-    const id = String(block.id ?? path);
-    let type = block.type || block.snapshot?.type || "unknown";
-    if (type === "fallback") type = block.snapshot?.type || type;
-    const element = knownText(type) || isContainer(type) ? null : elementFor(block.id);
-    if (["unknown", "fallback", "embed", "media"].includes(type) && (element?.matches?.("video") || element?.querySelector("video"))) type = "video";
-    if (["unknown", "fallback", "embed"].includes(type) && element?.querySelector("iframe")) type = "iframe";
-    const normalized = {
-      id,
-      type,
-      zone_state: { all_text: plain(block.zoneState?.allText), content: { ops: simplifyOps(block.zoneState?.content?.ops, id) } },
-      snapshot: snapshotFor(block, type, id, element),
-      children: childrenOf(block).map((child, i) => normalizeBlock(child, index, path + "-" + i, ancestors)).filter(Boolean)
-    };
-    ancestors.delete(block);
-    if (mediaOf(normalized)) index.set(id, { block, normalized });
-    return normalized;
+  function normalizeBlock(block, index = /* @__PURE__ */ new Map(), pending = new Set(pendingBlocks(block))) {
+    const assetId = createAssetIds();
+    const ancestors = /* @__PURE__ */ new Set();
+    const root = visit(block, "root");
+    const first = /* @__PURE__ */ new Map();
+    for (const entry of index.values()) {
+      const id = blockId(entry.block);
+      if (!id) continue;
+      if (first.has(id)) {
+        first.get(id).ambiguous = true;
+        entry.ambiguous = true;
+      } else first.set(id, entry);
+    }
+    for (const { block: block2, normalized, ambiguous } of index.values()) {
+      if (!ambiguous) continue;
+      const blocked = normalized.snapshot[normalized.type].blocked;
+      normalized.snapshot = snapshotFor(block2, normalized.type, blockId(block2), null);
+      normalized.snapshot[normalized.type].blocked ||= blocked;
+    }
+    return root;
+    function visit(block2, path) {
+      if (!block2 || ancestors.has(block2)) return null;
+      ancestors.add(block2);
+      const originalId = blockId(block2);
+      const id = originalId || path;
+      let type = plain(block2.type) || plain(block2.snapshot?.type) || "unknown";
+      if (type === "fallback") type = plain(block2.snapshot?.type) || type;
+      const element = knownText(type) || isContainer(type) ? null : elementFor(block2.id);
+      if (["unknown", "fallback", "embed", "media"].includes(type) && (element?.matches?.("video") || element?.querySelector("video"))) type = "video";
+      if (["unknown", "fallback", "embed"].includes(type) && element?.querySelector("iframe")) type = "iframe";
+      const normalized = {
+        id,
+        type,
+        zone_state: { all_text: plain(block2.zoneState?.allText), content: { ops: simplifyOps(block2.zoneState?.content?.ops, id) } },
+        snapshot: snapshotFor(block2, type, id, element),
+        children: []
+      };
+      if (pending.has(block2)) normalized.pending = true;
+      if (mediaOf(normalized)) {
+        normalized.id = assetId(mediaOf(block2) ? block2 : normalized, path);
+        if (normalized.id !== originalId) normalized.originalId = originalId;
+        if (!index.has(normalized.id)) index.set(normalized.id, { block: block2, normalized });
+      }
+      normalized.children = childrenOf(block2).map((child, i) => visit(child, path + "-" + i)).filter(Boolean);
+      ancestors.delete(block2);
+      return normalized;
+    }
   }
   function getRoot(page = window) {
     const root = page?.PageMain?.blockManager?.rootBlockModel;
@@ -234,13 +321,15 @@
     const pending = [];
     const seen = /* @__PURE__ */ new Set();
     function visit(block) {
-      if (seen.has(block)) return;
+      if (!block || seen.has(block)) return;
       seen.add(block);
       const snap = block.snapshot;
-      if (snap?.type === "pending" || block.type === "pending" || block.type === "synced_reference" && !block.isAllDataReady && !childrenOf(block).length || ["image", "video", "media"].includes(block.type) && !snap?.[block.type]?.token && !snap?.[block.type]?.url && !domSource(elementFor(block.id), block.type)) {
+      const children = childrenOf(block);
+      const media = mediaOf(block);
+      if ([block.type, snap?.type, snap?.text?.type, snap?.content?.type, block.zoneState?.content?.type].includes("pending") || block.isAllDataReady === false || block.type === "synced_reference" && !block.isAllDataReady && !children.length || media && ["image", "video", "media"].includes(block.type) && !media.token && !media.url && !domSource(elementFor(block.id), block.type)) {
         pending.push(block);
       }
-      childrenOf(block).forEach(visit);
+      children.forEach(visit);
     }
     visit(root);
     return pending;
@@ -257,7 +346,7 @@
         if (element) element.scrollIntoView({ block: "center", behavior: "instant" });
         else if (container) container.scrollTo({ top: container.scrollHeight * (round % 5 + 1) / 5, behavior: "instant" });
         await pause(300);
-        if (round >= 4 && pending.every((block) => ["image", "video", "media"].includes(block.type))) break;
+        if (round >= 4 && pending.every((block) => ["image", "video", "media"].includes(block.type) && block.snapshot?.type !== "pending")) break;
       }
     } finally {
       if (container && start !== void 0) container.scrollTop = start;
@@ -270,21 +359,22 @@
       const timer = setTimeout(() => item.url ? resolve("") : reject(new Error("timeout")), 6e3);
       const finish = (result) => {
         clearTimeout(timer);
-        if (!allowed(result) || result?.status === 403) return reject(new Error("403_forbidden"));
+        const status = Number(result?.status ?? result?.response?.status ?? result?.code);
+        if (!allowed(result) || status === 403 || status === 401 || /\b40[13]\b/.test(result?.message || "")) return reject(new Error("403_forbidden"));
         resolve(plain(result?.downloadUrl || result?.download_url || result?.src || result?.url || result));
       };
       try {
         if (typeof manager.getDownloadUrl === "function" && item.kind !== "image") {
-          Promise.resolve(manager.getDownloadUrl(item.token)).then(finish, (error) => finish({ status: error?.status }));
+          Promise.resolve(manager.getDownloadUrl(item.token)).then(finish, finish);
           return;
         }
         const request = manager.fetch({ token: item.token, isHD: true, fuzzy: false }, {}, finish);
         if (request?.then) request.then((result) => {
           if (result) finish(result);
-        }, (error) => finish({ status: error?.status }));
-        else if (typeof request === "string" || request?.src || request?.url) finish(request);
-      } catch {
-        finish(null);
+        }, finish);
+        else if (typeof request === "string" || request?.src || request?.url || request?.status || !allowed(request)) finish(request);
+      } catch (error) {
+        finish(error);
       }
     });
   }
@@ -318,12 +408,67 @@
       return new Blob(parts, { type: mime });
     } catch (error) {
       if (controller.signal.aborted || error.name === "AbortError") fail("timeout");
-      if (error instanceof TypeError) fail("cors_blocked");
+      if (error.status === 403 || error.status === 401) fail("403_forbidden");
+      if (error instanceof TypeError || error.name === "TypeError" || error.name === "NetworkError" || /network|failed to fetch/i.test(error.message)) fail("cors_blocked");
       throw error;
     } finally {
       clearTimeout(timer);
       controller.abort();
     }
+  }
+  async function resolveResource({ block, normalized, ambiguous }, item, limit) {
+    const managerFirst = item.kind === "image" || !isNativeUrl(item.url);
+    const manager = () => managerSource(block, item);
+    const sources = [
+      ...managerFirst ? [manager] : [],
+      item.url,
+      ...mediaUrls({ type: normalized.type, snapshot: block.snapshot }),
+      () => ambiguous ? "" : domSource(elementFor(block.id), normalized.type),
+      ...!managerFirst ? [manager] : []
+    ];
+    const tried = /* @__PURE__ */ new Set();
+    let failure;
+    let oversized = item.size > limit || limit <= 0;
+    for (const source of sources) {
+      let value;
+      try {
+        value = typeof source === "function" ? await source() : source;
+      } catch (error) {
+        if (error.message === "403_forbidden") return { reason: error.message };
+        failure ??= { reason: error.message || "expired_or_empty" };
+        continue;
+      }
+      if (!value) continue;
+      const url = isNativeUrl(value, baseUrl()) ? value : linkOf(value, baseUrl());
+      if (!isNativeUrl(url, baseUrl())) {
+        failure ??= { reason: "external_embed" };
+        continue;
+      }
+      if (tried.has(url)) continue;
+      tried.add(url);
+      if (isStream(url, item.mime)) return { reason: "stream_only", url };
+      const direct = /^https?:/i.test(url);
+      if (oversized) {
+        if (direct) return { reason: "too_large", url, mime: failure?.mime };
+        failure = { reason: "too_large", url: null };
+        continue;
+      }
+      try {
+        return { blob: await readResource(url, limit, item.kind) };
+      } catch (error) {
+        const reason = error.message;
+        if (reason === "stream_only") return { reason, url: linkOf(url) };
+        if (reason === "too_large") {
+          if (direct) return { reason, url, mime: error.mime };
+          oversized = true;
+          failure = { reason, url: null, mime: error.mime };
+          continue;
+        }
+        if (!/^(http_404|http_410|http_5\d\d|expired_or_empty|invalid_image|timeout|cors_blocked)$/.test(reason)) return { reason };
+        failure = { reason: !direct && item.kind === "video" && reason === "cors_blocked" ? "stream_only" : reason };
+      }
+    }
+    return failure || { reason: "expired_or_empty" };
   }
   function createSession() {
     const index = /* @__PURE__ */ new Map();
@@ -339,11 +484,13 @@
         const root = getRoot();
         if (!allowed(root) || !allowed(root.snapshot)) fail("\u5F53\u524D\u6587\u6863\u7981\u6B62\u4E0B\u8F7D\u3002");
         index.clear();
-        return {
+        const pending = new Set(pendingBlocks(root));
+        return checkedModel({
           title: plain(root.zoneState?.allText || document.title || "untitled").trim(),
-          root: normalizeBlock(root, index),
+          root: normalizeBlock(root, index, pending),
+          pendingCount: pending.size,
           pageUrl: baseUrl()
-        };
+        });
       },
       async open(id, limit) {
         release();
@@ -353,21 +500,11 @@
         const item = mediaOf(normalized);
         const root = getRoot();
         if (item.blocked || !allowed(root) || !allowed(root.snapshot) || !allowed(block) || !allowed(block.snapshot) || !allowed(block.snapshot?.[normalized.type])) return { reason: "403_forbidden" };
-        const managed = item.kind !== "image" && isNativeUrl(item.url) ? "" : await managerSource(block, item);
-        const candidates = [managed, item.url, domSource(elementFor(block.id), normalized.type)].filter(Boolean).map((value) => isNativeUrl(value, baseUrl()) ? value : linkOf(value, baseUrl()));
-        const url = candidates.find((value) => isNativeUrl(value, baseUrl()));
-        if (!url) return { reason: candidates.length ? "external_embed" : "expired_or_empty" };
-        if (isStream(url, item.mime)) return { reason: "stream_only", url };
-        const direct = candidates.find((value) => /^https?:/i.test(value) && isNativeUrl(value) && !isStream(value));
-        if (item.size > limit || limit <= 0) return { reason: "too_large", url: direct };
-        try {
-          held = await readResource(url, limit, item.kind);
-          expiry = setTimeout(release, 9e4);
-          return { size: held.size, mime: held.type };
-        } catch (error) {
-          const reason = url.startsWith("blob:") && item.kind === "video" && error.message === "cors_blocked" ? "stream_only" : error.message;
-          return { reason, mime: error.mime, url: reason === "stream_only" ? linkOf(url) : direct };
-        }
+        const result = await resolveResource(entry, item, limit);
+        if (!result.blob) return result;
+        held = result.blob;
+        expiry = setTimeout(release, 9e4);
+        return { size: held.size, mime: held.type };
       },
       async chunk(offset) {
         if (!held || !Number.isSafeInteger(offset) || offset < 0 || offset >= held.size) fail("expired_or_empty");

@@ -1,4 +1,4 @@
-import { blockReference, childrenOf, isContainer, isNativeUrl, isStream, knownText, linkOf, mediaOf, wordImageType } from "./model.js";
+import { blockId, blockReference, childrenOf, createAssetIds, isContainer, isNativeUrl, isStream, knownText, linkOf, mediaOf, wordImageType } from "./model.js";
 
 export const LIMITS = { file: 50 * 1024 * 1024, total: 150 * 1024 * 1024 };
 
@@ -42,6 +42,11 @@ export const reasons = {
   stream_only: "流媒体，仅保留链接", unsupported_block: "未支持的块", missing_link: "未找到目标链接，返回原文查看",
   invalid_image: "图片格式无效", unsupported_image: "Word 不支持该图片格式", bypass_download: "超出打包限额，已单独下载",
   download_interrupted: "下载中断", download_failed: "下载失败", word_link: "Word 中保留链接",
+  download_stalled: "下载连续 2 分钟无进展，已取消", download_paused: "下载暂停超过 2 分钟，已取消",
+  download_cancelled: "下载已取消", download_unavailable: "无法确认下载状态，已取消",
+  cancel_timeout: "取消下载超时，请检查浏览器下载列表",
+  empty_download: "下载文件为空或无法确认大小", invalid_download: "下载返回错误页面或非媒体内容",
+  pending_block: "内容未加载完成，请刷新原文重试", http_404: "资源未找到或已失效（404）",
 };
 
 export function reasonLabel(reason) {
@@ -52,19 +57,32 @@ export function describeAsset(item) {
   const label = item.kind === "video" ? "视频" : item.kind === "image" ? "图片" : "附件";
   const title = label + " · " + item.name;
   const note = item.reason ? reasonLabel(item.reason) + (item.status === "bypass" ? " " + item.filename : "") : "";
-  return { title, note, url: linkOf(item.source || item.url) };
+  const url = item.status === "failed" ? item.documentLink : item.source || item.url;
+  return { title, note, url: linkOf(url) };
 }
 
 export function assetFor(block, assets) {
   const item = mediaOf(block);
   if (!item) return null;
-  return assets.get(item.id) || { ...item, reason: item.source ? "" : "expired_or_empty" };
+  return assets.get(assets.keysByBlock?.get(block) ?? item.id) || { ...item, reason: item.source ? "" : "expired_or_empty" };
 }
 
-function collect(root) {
+function documentLink(pageUrl, block) {
+  if (!isNativeUrl(pageUrl)) return "";
+  const page = new URL(pageUrl);
+  if (!/^\/(wiki|docx)\//.test(page.pathname)) return "";
+  page.search = "";
+  page.hash = block.originalId ?? blockId(block);
+  return page.href;
+}
+
+function collect(model, keysByBlock) {
+  const { root, pageUrl } = model;
+  const assetId = createAssetIds();
   const queue = new Map();
   const notices = [];
-  function visit(block) {
+  let pendingCount = root?.pending ? 1 : 0;
+  function visit(block, path) {
     const item = mediaOf(block);
     const ref = blockReference(block);
     const children = childrenOf(block);
@@ -72,20 +90,26 @@ function collect(root) {
     for (const op of block.zone_state?.content?.ops || []) {
       if (op.attributes?.missingTarget) notices.push({ name: op.insert || "@文档", reason: "missing_link", status: op.attributes.link ? "link" : "failed" });
     }
-    if (item) queue.set(item.id, item);
-    else if (ref) {
+    if (block.pending) pendingCount++;
+    if (item) {
+      const id = assetId(block, path);
+      keysByBlock.set(block, id);
+      if (!queue.has(id)) queue.set(id, { ...item, id, documentLink: documentLink(pageUrl, block) });
+    } else if (ref) {
       let reason;
       if (ref.fallback || !ref.url) reason = "missing_link";
       else if (isStream(ref.url) || type === "stream_only") reason = "stream_only";
       else if (["iframe", "embed", "external_link"].includes(type)) reason = "external_embed";
       if (reason) notices.push({ name: ref.title || ref.label, reason, status: ref.url ? "link" : "failed" });
-    } else if (!knownText(type) && (!isContainer(type) || (!children.length && type === "synced_reference"))) {
+    } else if (!block.pending && !knownText(type) && (!isContainer(type) || (!children.length && type === "synced_reference"))) {
       notices.push({ name: type || "未知块", reason: "unsupported_block", status: "failed" });
     }
-    children.forEach(visit);
+    children.forEach((child, i) => visit(child, path + "-" + i));
   }
-  childrenOf(root).forEach(visit);
-  return { queue: Array.from(queue.values()), notices };
+  childrenOf(root).forEach((child, i) => visit(child, "root-" + i));
+  if (Number.isSafeInteger(model.pendingCount) && model.pendingCount > 0) pendingCount = model.pendingCount;
+  if (pendingCount) notices.unshift({ name: "未加载完成的内容块 " + pendingCount + " 个", reason: "pending_block", status: "failed", count: pendingCount });
+  return { queue: Array.from(queue.values()), notices, pendingCount };
 }
 
 function failure(item, reason) {
@@ -106,8 +130,11 @@ export function detectMime(bytes, mime) {
 }
 
 export async function prepareAssets(model, { format = "markdown", open, read, bypass, progress = () => {}, limits = LIMITS }) {
-  const { queue, notices } = collect(model.root);
   const assets = new Map();
+  // Direct model callers may supply blank or colliding IDs. Bind each node
+  // without mutating the input or exposing its original URL as a lookup key.
+  assets.keysByBlock = new WeakMap();
+  const { queue, notices, pendingCount } = collect(model, assets.keysByBlock);
   const names = new Set();
   let total = 0;
   async function processOne(item) {
@@ -120,15 +147,16 @@ export async function prepareAssets(model, { format = "markdown", open, read, by
     const meta = await open(item.id, limit);
     if (!meta) return failure(item, "expired_or_empty");
     if (meta.reason && meta.reason !== "too_large") {
-      if (meta.reason === "stream_only" && linkOf(meta.url)) item.source = linkOf(meta.url);
+      if (meta.reason === "stream_only") item.source = linkOf(meta.url) || item.documentLink;
       return failure(item, meta.reason);
     }
     if (meta.reason === "too_large" || meta.size > limit || oversized) {
-      const url = meta.url || item.url;
+      const url = Object.hasOwn(meta, "url") ? meta.url : item.url;
       if (format !== "markdown" || item.kind === "image" || !isNativeUrl(url) || isStream(url)) return failure(item, "too_large");
       const filename = uniqueFilename({ ...item, url, mime: meta.mime || item.mime }, names);
       const actual = await bypass(url, filename);
-      return { ...item, reason: "bypass_download", status: "bypass", filename: actual || filename };
+      return { ...item, source: url === item.url ? item.source : item.documentLink || url,
+        reason: "bypass_download", status: "bypass", filename: actual || filename };
     }
     if (!Number.isSafeInteger(meta.size) || meta.size <= 0) return failure(item, "expired_or_empty");
     const bytes = await read(item.id, meta.size);
@@ -153,6 +181,6 @@ export async function prepareAssets(model, { format = "markdown", open, read, by
   }
   const counts = { image: 0, video: 0, file: 0, bypass: 0, link: 0, failed: 0 };
   for (const item of assets.values()) if (item.status === "packed") counts[item.kind]++;
-  for (const { status } of notices) counts[status]++;
-  return { assets, notices, counts };
+  for (const { status, count = 1 } of notices) counts[status] += count;
+  return { assets, notices, counts, pendingCount };
 }

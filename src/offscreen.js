@@ -1,10 +1,11 @@
-import { prepareAssets, reasonLabel, sanitizeFilename } from "./assets.js";
+import { prepareAssets, reasonLabel, reasons, sanitizeFilename } from "./assets.js";
 import { buildArchive } from "./archive.js";
 import { renderWord } from "./word.js";
 import { downloadFile, readChunks, saveBlob } from "./download.js";
 
 let state;
 let expiry;
+let generation = 0;
 async function rpc(type, params) {
   const result = await chrome.runtime.sendMessage({ target: "worker", type, ...params });
   if (!result || result.error) throw new Error(result?.error || "扩展连接已断开。");
@@ -13,6 +14,11 @@ async function rpc(type, params) {
 
 async function run({ tabId, pageUrl, format }) {
   const progress = (text) => { state.text = text; };
+  const observe = (name) => ({ paused, bytesReceived = 0, totalBytes }) => {
+    const percent = totalBytes > 0 ? Math.min(100, Math.floor(bytesReceived / totalBytes * 100)) + "%" :
+      (bytesReceived / 1048576).toFixed(1) + " MiB";
+    progress((paused ? "下载已暂停，连续 2 分钟无进展将取消" : "正在保存") + " · " + name + " · " + percent);
+  };
   const word = format === "word";
   const documentId = await rpc("page", { tabId, pageUrl, action: "inject" });
   const page = (action, ...args) => rpc("page", { tabId, documentId, pageUrl, action, args });
@@ -25,7 +31,7 @@ async function run({ tabId, pageUrl, format }) {
       read: (_, size) => readChunks(size, (offset) => page("chunk", offset)),
       bypass: (url, filename) => {
         progress("正在单独下载 " + filename);
-        return downloadFile(url, filename, rpc);
+        return downloadFile(url, filename, rpc, undefined, observe(filename));
       },
     });
   } finally {
@@ -35,26 +41,31 @@ async function run({ tabId, pageUrl, format }) {
   const blob = word ? await renderWord(model, prepared.assets) : await buildArchive(model, prepared);
   prepared.assets.clear();
   progress("正在等待浏览器保存文件…");
-  const filename = await saveBlob(blob, sanitizeFilename(model.title) + (word ? ".docx" : ".zip"), rpc);
+  const name = sanitizeFilename(model.title) + (word ? ".docx" : ".zip");
+  const filename = await saveBlob(blob, name, rpc, undefined, observe(name));
   const { image, video, file, bypass, link, failed } = prepared.counts;
-  const reasons = [...new Set(prepared.notices.map(({ reason }) => reasonLabel(reason)))].slice(0, 3);
+  const details = [...new Set(prepared.notices.map(({ reason }) => reasonLabel(reason)))].slice(0, 3);
   const packed = word ? `内嵌图片 ${image}` : `已打包图片 ${image}、视频 ${video}、附件 ${file}`;
   return `已保存 ${filename}\n${packed}，单独下载 ${bypass}，仅留链接 ${link}，失败 ${failed}。` +
-    (reasons.length ? "\n" + reasons.join("、") + (word ? "" : "。详见 _export-report.md") : "");
+    (prepared.pendingCount ? "\n未加载完成的内容块 " + prepared.pendingCount + " 个，请刷新原文重试。" : "") +
+    (details.length ? "\n" + details.join("、") + (word ? "" : "。详见 _export-report.md") : "");
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.target !== "offscreen" || sender.id !== chrome.runtime.id) return;
   if (message.type === "run" && !state?.running) {
     clearTimeout(expiry);
-    state = { running: true, text: "正在读取文档，请保持原页面打开…" };
-    run(message).then((text) => { state = { running: false, text }; }, (error) => {
-      const detail = ["download_failed", "download_interrupted", "expired_or_empty"].includes(error.message)
-        ? reasonLabel(error.message) : error.message;
-      state = { running: false, text: "导出失败，" + detail };
+    const job = { generation: ++generation, running: true, text: "正在读取文档，请保持原页面打开…" };
+    state = job;
+    run(message).then((text) => { job.text = text; }, (error) => {
+      const detail = Object.hasOwn(reasons, error.message) ? reasonLabel(error.message) : error.message;
+      job.text = "导出失败，" + detail;
     }).finally(() => {
+      job.running = false;
       // Keep a short summary available when the user reopens the popup.
-      expiry = setTimeout(() => rpc("dispose").catch(() => {}), 180000);
+      expiry = setTimeout(() => {
+        if (state === job) rpc("dispose", { generation: job.generation }).catch(() => {});
+      }, 180000);
     });
   }
   respond(state ?? null);

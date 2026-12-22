@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { resolveObjectURL } from "node:buffer";
+import { setImmediate as flush } from "node:timers/promises";
 import JSZip from "jszip";
-import { downloadFile, saveBlob } from "../src/download.js";
+import { downloadFile, hasPendingDownloads, saveBlob } from "../src/download.js";
 import { LIMITS, prepareAssets } from "../src/assets.js";
 import { buildArchive } from "../src/archive.js";
 
@@ -45,10 +47,13 @@ test("temporary search errors and missing observations keep Blob valid until com
   await assert.rejects(fetch(url));
 });
 
-test("persistent errors have bounded retries and cancellation grace before releasing the Blob", async () => {
+test("persistent errors have bounded foreground retries and defer Blob release until recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   let url, attempts = 0, cancelled = 0, waits = 0;
+  let recovered = false;
   const promise = saveBlob(new Blob(["waiting"]), "x.zip", async (method, data) => {
     if (method === "download") { url = data.url; return 20; }
+    if (recovered) return { state: "complete" };
     if (method === "cancel") cancelled++;
     else attempts++;
     throw new Error("worker not reachable");
@@ -60,6 +65,12 @@ test("persistent errors have bounded retries and cancellation grace before relea
   assert.equal(cancelled, 1);
   assert.equal(attempts, 9);
   assert.equal(waits, 8);
+  assert.equal(await (await fetch(url)).text(), "waiting");
+  assert.equal(hasPendingDownloads(), true);
+  recovered = true;
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(hasPendingDownloads(), false);
   await assert.rejects(fetch(url));
 });
 
@@ -95,4 +106,75 @@ test("empty, JSON, HTML and invalid video bypasses are failures in the counts an
   assert.equal(report.match(/下载文件为空/g).length, 2);
   assert.equal(report.match(/非媒体内容/g).length, 4);
   assert.doesNotMatch(await zip.file("errors.md").async("text"), /已单独下载/);
+});
+
+test("startup timeout releases the job, cancels a late ID and retains its Blob until termination", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let url, respond, cancelled, state = "in_progress", error;
+  const first = saveBlob(new Blob(["delayed"]), "slow.zip", async (method, data) => {
+    if (method === "download") {
+      url = data.url;
+      return new Promise((resolve) => { respond = resolve; });
+    }
+    if (method === "cancel") cancelled = data.id;
+    if (method === "search") return { state };
+  }).catch((e) => { error = e; });
+  await flush();
+  t.mock.timers.tick(30000);
+  await flush();
+  assert.equal(error?.message, "download_start_timeout");
+  await first;
+  assert.equal(hasPendingDownloads(), true);
+  assert.ok(resolveObjectURL(url));
+  const second = await saveBlob(new Blob(["next"]), "next.zip", async (type) => type === "download" ? 22 : { state: "complete" });
+  assert.equal(second, "next.zip");
+  respond(21);
+  await flush();
+  assert.equal(cancelled, 21);
+  assert.ok(resolveObjectURL(url));
+  state = "interrupted";
+  t.mock.timers.tick(10000);
+  await flush();
+  assert.equal(hasPendingDownloads(), false);
+  assert.equal(resolveObjectURL(url), undefined);
+});
+
+test("late rejected start releases a Blob only after failure is known", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let url, rejectStart, failure;
+  const job = saveBlob(new Blob(["file"]), "x.zip", (_, data) => {
+    url = data.url;
+    return new Promise((resolve, reject) => { rejectStart = reject; });
+  }).catch((error) => { failure = error; });
+  await flush();
+  t.mock.timers.tick(30000);
+  await flush();
+  assert.equal(failure?.message, "download_start_timeout");
+  await job;
+  assert.ok(resolveObjectURL(url));
+  rejectStart(new Error("Chrome rejected the download"));
+  await flush();
+  assert.equal(resolveObjectURL(url), undefined);
+});
+
+test("cancel timeout does not revoke an active Blob even after the popup summary expires", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let url, state = "in_progress", cancels = 0;
+  const rpc = async (type, data) => {
+    if (type === "download") { url = data.url; return 23; }
+    if (type === "cancel") { cancels++; return true; }
+    return { state, bytesReceived: 12, paused: true };
+  };
+  await assert.rejects(saveBlob(new Blob(["file"]), "x.zip", rpc, noSleep), /cancel_timeout/);
+  assert.equal(hasPendingDownloads(), true);
+  assert.equal(cancels, 1);
+  assert.ok(resolveObjectURL(url));
+  t.mock.timers.tick(600000);
+  await flush();
+  assert.ok(resolveObjectURL(url));
+  state = "complete";
+  t.mock.timers.tick(60000);
+  await flush();
+  assert.equal(hasPendingDownloads(), false);
+  assert.equal(resolveObjectURL(url), undefined);
 });

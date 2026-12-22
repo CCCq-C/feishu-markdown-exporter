@@ -44,6 +44,7 @@ export const reasons = {
   download_interrupted: "下载中断", download_failed: "下载失败", word_link: "Word 中保留链接",
   download_stalled: "下载连续 2 分钟无进展，已取消", download_paused: "下载暂停超过 2 分钟，已取消",
   download_cancelled: "下载已取消", download_unavailable: "无法确认下载状态，已取消",
+  download_start_timeout: "下载启动超过 30 秒，请检查浏览器下载列表，迟到的任务会尝试取消",
   cancel_timeout: "取消下载超时，请检查浏览器下载列表",
   empty_download: "下载文件为空或无法确认大小", invalid_download: "下载返回错误页面或非媒体内容",
   pending_block: "内容未加载完成，请刷新原文重试", http_404: "资源未找到或已失效（404）",
@@ -92,9 +93,11 @@ function collect(model, keysByBlock) {
     }
     if (block.pending) pendingCount++;
     if (item) {
-      const id = assetId(block, path);
+      // The page already assigned the lookup key with its permission context.
+      // Only raw models without a page index need a local key.
+      const id = block.assetId ?? assetId(block, path);
       keysByBlock.set(block, id);
-      if (!queue.has(id)) queue.set(id, { ...item, id, documentLink: documentLink(pageUrl, block) });
+      if (!queue.has(id)) queue.set(id, { ...item, id, indexed: Boolean(block.assetId), documentLink: documentLink(pageUrl, block) });
     } else if (ref) {
       let reason;
       if (ref.fallback || !ref.url) reason = "missing_link";
@@ -140,14 +143,14 @@ export async function prepareAssets(model, { format = "markdown", open, read, by
   async function processOne(item) {
     if (item.blocked) return failure(item, "403_forbidden");
     if (isStream(item.url, item.mime) || isStream(item.name)) return failure(item, "stream_only");
-    if (item.url && !isNativeUrl(item.url, model.pageUrl) && !(item.kind === "image" && item.token)) return failure(item, "external_embed");
+    if (!item.indexed && item.url && !isNativeUrl(item.url, model.pageUrl) && !item.token) return failure(item, "external_embed");
     if (format === "word" && item.kind !== "image") return failure(item, "word_link");
     const limit = Math.min(limits.file, limits.total - total);
     const oversized = item.size > limit || !limit;
     const meta = await open(item.id, limit);
     if (!meta) return failure(item, "expired_or_empty");
     if (meta.reason && meta.reason !== "too_large") {
-      if (meta.reason === "stream_only") item.source = linkOf(meta.url) || item.documentLink;
+      if (meta.reason === "stream_only" || meta.reason === "external_embed") item.source = linkOf(meta.url) || item.documentLink;
       return failure(item, meta.reason);
     }
     if (meta.reason === "too_large" || meta.size > limit || oversized) {
@@ -164,7 +167,11 @@ export async function prepareAssets(model, { format = "markdown", open, read, by
     const detected = detectMime(bytes, meta.mime && meta.mime !== "application/octet-stream" ? meta.mime : item.mime);
     const extension = /\.(png|jpe?g|gif|bmp)$/i.exec(item.name)?.[1];
     const mime = (!detected || detected === "application/octet-stream") && extension ? "image/" + extension.toLowerCase() : detected;
-    if (format === "word" && !wordImageType(mime)) return failure(item, "unsupported_image");
+    if (format === "word" && !wordImageType(mime)) {
+      // The first URL may be expired. Only the winning source is known to work.
+      if (Object.hasOwn(meta, "url")) item.source = linkOf(meta.url) || item.documentLink;
+      return failure(item, "unsupported_image");
+    }
     total += bytes.length;
     return { ...item, mime, bytes, status: "packed", filename: uniqueFilename({ ...item, mime }, names) };
   }

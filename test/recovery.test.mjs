@@ -239,3 +239,94 @@ test("ordered seq is bounded and scalar, entire model has a UTF-8 byte guard bef
   window.PageMain.blockManager.rootBlockModel.children = [text("large", "大".repeat(Math.ceil(MAX_MODEL_BYTES / 3)))];
   await assert.rejects(session.extract(), /超过 16 MiB/);
 });
+
+test("each source preserves repeated positions and an empty container cannot hide a richer counterpart", async () => {
+  const empty = { id: "group", type: "column", children: [] };
+  const rich = { ...empty, children: [text("inside", "included")] };
+  const repeated = text("same", "twice");
+  const middle = text("middle", "between");
+  for (const key of ["children", "synced_children", "inner"]) {
+    const lists = { children: [empty], synced_children: [rich], inner: [empty] };
+    lists[key].push(repeated, middle, repeated);
+    const source = { type: "page", ...lists, innerBlockManager: { rootBlockModel: { children: lists.inner } } };
+    assert.deepEqual(childrenOf(source), [rich, repeated, middle, repeated]);
+    const root = normalizeBlock(source);
+    assert.equal(renderMarkdown({ root }), "included\n\ntwice\n\nbetween\n\ntwice\n");
+    assert.match(await word({ root }), /included[\s\S]*twice[\s\S]*between[\s\S]*twice/);
+  }
+  const one = text("id", "value");
+  assert.deepEqual(childrenOf({ children: [one], synced_children: [one, one] }), [one, one]);
+  assert.deepEqual(childrenOf({ children: [one, one], synced_children: [one] }), [one, one]);
+  assert.deepEqual(childrenOf({ children: [text("id", "")], synced_children: [one] }), [one]);
+  const wrap = (child) => ({ id: "outer", type: "column", children: [child] });
+  const nested = { children: [wrap(empty)], synced_children: [wrap(rich)] };
+  assert.equal(renderMarkdown({ root: normalizeBlock(nested) }), "included\n");
+});
+
+test("one page asset key per permission context survives serialization, even with denied first", async (t) => {
+  const shared = file("same", "document.pdf", "same", "sameToken");
+  const denied = { ...shared, canDownload: false };
+  const requests = [];
+  const session = mount(t, [
+    { id: "branch1", type: "column", children: [denied] },
+    { id: "branch2", type: "column", children: [shared] },
+    { id: "branch3", type: "column", can_download: false, children: [shared] },
+  ], async (url) => { requests.push(url); return new Response("document"); });
+  const model = JSON.parse(JSON.stringify(await session.extract()));
+  const [bad, good, inherited] = model.root.children.map((group) => group.children[0]);
+  assert.notEqual(bad.id, good.id);
+  assert.equal(inherited.id, bad.id);
+  const opened = [];
+  const io = pipeline(session);
+  const result = await prepareAssets(model, { ...io, open: (id, limit) => { opened.push(id); return io.open(id, limit); } });
+  assert.deepEqual(opened, [good.id]);
+  assert.deepEqual(requests, [host + "same"]);
+  assert.deepEqual([...result.assets.keys()], [bad.id, good.id]);
+  assert.equal(result.assets.get(good.id).status, "packed");
+  assert.equal(result.assets.get(bad.id).reason, "403_forbidden");
+  const md = renderMarkdown(model, result.assets);
+  assert.equal(md.match(/assets\/document\.pdf/g).length, 1);
+  assert.equal(md.match(/无下载权限/g).length, 2);
+});
+
+test("fallback WebP and SVG in Word never reuse a failed signature, including a Blob fallback", async (t) => {
+  const items = ["webp", "svg"].map((type) => ({ id: type, type: "image", snapshot: { image: {
+    name: "test." + type, url: host + "bad?signature=dead-" + type,
+    src: type === "webp" ? host + "working.webp" : "blob:https://team.feishu.cn/transient",
+  } } }));
+  const requested = [];
+  const session = mount(t, items, async (url) => {
+    requested.push(url);
+    if (url.includes("dead")) return new Response(null, { status: 404 });
+    return new Response("ok", { headers: { "content-type": url.startsWith("blob:") ? "image/svg+xml" : "image/webp" } });
+  });
+  const model = await session.extract();
+  const result = await prepareAssets(model, pipeline(session, "word"));
+  const xml = await word(model, result.assets);
+  assert.equal(requested.length, 4);
+  assert.equal(result.counts.link, 2);
+  assert.doesNotMatch(xml, /dead-|signature=|blob:|page-secret/);
+  assert.ok(xml.includes(host + "working.webp") || xml.includes(doc + "#webp"));
+  assert.ok(xml.includes(doc + "#svg"));
+});
+
+test("foreign first is link-only after native candidates fail, never fetched instead of local media", async (t) => {
+  const external = "https://cdn.example.org/file.mp4";
+  const items = ["ok", "fail"].map((id) => ({ id, type: "video", snapshot: { video: {
+    name: id + ".mp4", url: external, src: host + id,
+  } } }));
+  const requested = [];
+  const session = mount(t, items, async (url) => {
+    requested.push(url);
+    if (url.endsWith("/fail")) return new Response(null, { status: 404 });
+    return new Response("video", { headers: { "content-type": "video/mp4" } });
+  });
+  const model = await session.extract();
+  const result = await prepareAssets(model, pipeline(session));
+  assert.deepEqual(requested, [host + "ok", host + "fail"]);
+  assert.equal(result.counts.video, 1);
+  assert.equal(result.counts.link, 1);
+  const md = renderMarkdown(model, result.assets);
+  assert.ok(md.includes("./assets/ok.mp4"));
+  assert.equal(md.split(external).length - 1, 1);
+});

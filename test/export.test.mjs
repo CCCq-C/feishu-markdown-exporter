@@ -74,7 +74,7 @@ test("sanitizes traversal, devices, control characters, case-insensitive duplica
 
 test("one ZIP, STORE binary, ID-based encoded local paths even with remote or empty image URL, no success report", async () => {
   const first = media("a", "image", "猫 #50% (1).png", host + "temp.png?sign=secret");
-  const input = model(first, media("ab", "image", "blank.png", "", { token: "t" }), { type: "column", children: [first] },
+  const input = model(first, media("ab", "image", "blank.png", "", { token: "t" }), first,
     media("v", "video", "movie.mp4", host + "video"), media("p", "file", "../spec.pdf", host + "spec"));
   const prepared = await prepareAssets(input, defaults);
   assert.deepEqual(prepared.counts, { image: 2, video: 1, file: 1, bypass: 0, link: 0, failed: 0 });

@@ -2406,7 +2406,8 @@
     const id = block?.id;
     return typeof id === "string" || Number.isFinite(id) ? String(id).trim() : "";
   }
-  function identity(block) {
+  var allowed = (obj) => !obj?.disableDownload && !obj?.disable_download && ![obj?.canDownload, obj?.can_download, obj?.downloadable, obj?.permissions?.download, obj?.permission?.can_download].includes(false);
+  function identity(block, blocked) {
     const id = blockId(block);
     if (!id) return block;
     const item = mediaOf(block);
@@ -2419,30 +2420,63 @@
       item.source,
       item.mime,
       item.size,
-      item.blocked,
+      blocked ?? item.blocked,
       mediaUrls(block)
     ]) : JSON.stringify([id]);
   }
-  function childrenOf(block) {
-    const children = [];
+  function childSources(block) {
+    return [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children].filter((items) => Array.isArray(items) && items.length);
+  }
+  function completeness(block) {
     const seen = /* @__PURE__ */ new Set();
-    for (const source of [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children]) {
-      if (!Array.isArray(source)) continue;
+    const stack = [block];
+    let content = 0;
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      const zone = node.zoneState || node.zone_state;
+      if (zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(node) || blockReference(node)) content++;
+      for (const source of childSources(node)) for (const child of source) stack.push(child);
+    }
+    return { content, nodes: seen.size };
+  }
+  function moreComplete(candidate, current) {
+    if (candidate === current) return false;
+    const a = completeness(candidate), b = completeness(current);
+    return a.content > b.content || a.content === b.content && a.nodes > b.nodes;
+  }
+  function childrenOf(block) {
+    const sources = childSources(block);
+    if (sources.length < 2) return sources[0]?.filter(Boolean) || [];
+    const children = [];
+    const positions = /* @__PURE__ */ new Map();
+    for (const source of sources) {
+      const counts = /* @__PURE__ */ new Map();
       for (const child of source) {
         if (!child) continue;
         const key = identity(child);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        children.push(child);
+        const occurrence = counts.get(key) || 0;
+        counts.set(key, occurrence + 1);
+        if (!positions.has(key)) positions.set(key, []);
+        const indices = positions.get(key);
+        const position = indices[occurrence];
+        if (position === void 0) {
+          indices.push(children.length);
+          children.push(child);
+        } else if (moreComplete(child, children[position])) {
+          children[position] = child;
+        }
       }
     }
     return children;
   }
   function createAssetIds() {
-    const byIdentity = /* @__PURE__ */ new Map();
+    const available = /* @__PURE__ */ new Map(), restricted = /* @__PURE__ */ new Map();
     const used = /* @__PURE__ */ new Set();
-    return (block, path) => {
-      const key = identity(block);
+    return (block, path, blocked = mediaOf(block)?.blocked) => {
+      const byIdentity = blocked ? restricted : available;
+      const key = identity(block, blocked);
       if (byIdentity.has(key)) return byIdentity.get(key);
       const base = blockId(block) || path;
       let id = base;
@@ -2573,7 +2607,8 @@
     const video = type === "video" || mime.startsWith("video/") || /\.(?:mp4|mov|webm|avi|mkv|m4v|flv|m3u8|mpd)$/i.test(name);
     const kind = type === "image" ? "image" : video || type === "media" && !mime.startsWith("audio/") ? "video" : "file";
     const id = blockId(block);
-    const url = mediaUrls(block)[0] || "";
+    const urls = mediaUrls(block);
+    const url = urls.find((candidate) => isNativeUrl(candidate) && !isStream(candidate)) || urls[0] || "";
     return {
       id,
       kind,
@@ -2583,7 +2618,7 @@
       token: plain(data.token || data.file_token || data.fileToken),
       url,
       source: linkOf(data.source) || linkOf(data.link) || linkOf(data.url) || linkOf(url),
-      blocked: data.blocked === true || data.can_download === false || data.downloadable === false || snap.can_download === false
+      blocked: data.blocked === true || !allowed(block) || !allowed(snap) || !allowed(data)
     };
   }
   function isContainer(type) {
@@ -2663,6 +2698,7 @@
     download_paused: "\u4E0B\u8F7D\u6682\u505C\u8D85\u8FC7 2 \u5206\u949F\uFF0C\u5DF2\u53D6\u6D88",
     download_cancelled: "\u4E0B\u8F7D\u5DF2\u53D6\u6D88",
     download_unavailable: "\u65E0\u6CD5\u786E\u8BA4\u4E0B\u8F7D\u72B6\u6001\uFF0C\u5DF2\u53D6\u6D88",
+    download_start_timeout: "\u4E0B\u8F7D\u542F\u52A8\u8D85\u8FC7 30 \u79D2\uFF0C\u8BF7\u68C0\u67E5\u6D4F\u89C8\u5668\u4E0B\u8F7D\u5217\u8868\uFF0C\u8FDF\u5230\u7684\u4EFB\u52A1\u4F1A\u5C1D\u8BD5\u53D6\u6D88",
     cancel_timeout: "\u53D6\u6D88\u4E0B\u8F7D\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u6D4F\u89C8\u5668\u4E0B\u8F7D\u5217\u8868",
     empty_download: "\u4E0B\u8F7D\u6587\u4EF6\u4E3A\u7A7A\u6216\u65E0\u6CD5\u786E\u8BA4\u5927\u5C0F",
     invalid_download: "\u4E0B\u8F7D\u8FD4\u56DE\u9519\u8BEF\u9875\u9762\u6216\u975E\u5A92\u4F53\u5185\u5BB9",
@@ -2708,9 +2744,9 @@
       }
       if (block.pending) pendingCount++;
       if (item) {
-        const id = assetId(block, path);
+        const id = block.assetId ?? assetId(block, path);
         keysByBlock.set(block, id);
-        if (!queue2.has(id)) queue2.set(id, { ...item, id, documentLink: documentLink(pageUrl, block) });
+        if (!queue2.has(id)) queue2.set(id, { ...item, id, indexed: Boolean(block.assetId), documentLink: documentLink(pageUrl, block) });
       } else if (ref) {
         let reason;
         if (ref.fallback || !ref.url) reason = "missing_link";
@@ -2752,14 +2788,14 @@
     async function processOne(item) {
       if (item.blocked) return failure(item, "403_forbidden");
       if (isStream(item.url, item.mime) || isStream(item.name)) return failure(item, "stream_only");
-      if (item.url && !isNativeUrl(item.url, model.pageUrl) && !(item.kind === "image" && item.token)) return failure(item, "external_embed");
+      if (!item.indexed && item.url && !isNativeUrl(item.url, model.pageUrl) && !item.token) return failure(item, "external_embed");
       if (format === "word" && item.kind !== "image") return failure(item, "word_link");
       const limit = Math.min(limits.file, limits.total - total);
       const oversized = item.size > limit || !limit;
       const meta = await open(item.id, limit);
       if (!meta) return failure(item, "expired_or_empty");
       if (meta.reason && meta.reason !== "too_large") {
-        if (meta.reason === "stream_only") item.source = linkOf(meta.url) || item.documentLink;
+        if (meta.reason === "stream_only" || meta.reason === "external_embed") item.source = linkOf(meta.url) || item.documentLink;
         return failure(item, meta.reason);
       }
       if (meta.reason === "too_large" || meta.size > limit || oversized) {
@@ -2781,7 +2817,10 @@
       const detected = detectMime(bytes, meta.mime && meta.mime !== "application/octet-stream" ? meta.mime : item.mime);
       const extension = /\.(png|jpe?g|gif|bmp)$/i.exec(item.name)?.[1];
       const mime = (!detected || detected === "application/octet-stream") && extension ? "image/" + extension.toLowerCase() : detected;
-      if (format === "word" && !wordImageType(mime)) return failure(item, "unsupported_image");
+      if (format === "word" && !wordImageType(mime)) {
+        if (Object.hasOwn(meta, "url")) item.source = linkOf(meta.url) || item.documentLink;
+        return failure(item, "unsupported_image");
+      }
       total += bytes.length;
       return { ...item, mime, bytes, status: "packed", filename: uniqueFilename({ ...item, mime }, names) };
     }
@@ -22064,8 +22103,17 @@
 
   // src/download.js
   var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  var START_MS = 3e4;
   var STALL_MS = 12e4;
   var SEARCH_RETRIES = 3;
+  var cleanups = /* @__PURE__ */ new Set();
+  var hasPendingDownloads = () => cleanups.size > 0;
+  function defer(task) {
+    cleanups.add(task);
+    const done = () => cleanups.delete(task);
+    task.then(done, done);
+    return task;
+  }
   async function query(rpc2, type, id) {
     let timeout;
     try {
@@ -22084,6 +22132,27 @@
   function terminal(item) {
     return ["complete", "interrupted", "cancelled", "canceled"].includes(item?.state);
   }
+  async function startDownload(url, filename, rpc2) {
+    const request = Promise.resolve(rpc2("download", { url, filename }));
+    const expired = /* @__PURE__ */ Symbol("start timeout");
+    let timer;
+    try {
+      const id = await Promise.race([request, new Promise((resolve) => {
+        timer = setTimeout(() => resolve(expired), START_MS);
+      })]);
+      if (id === expired) {
+        const pendingId = defer(request.then(async (lateId) => {
+          if (Number.isInteger(lateId)) await query(rpc2, "cancel", lateId);
+          return lateId;
+        }, () => null));
+        throw Object.assign(new Error("download_start_timeout"), { pendingId });
+      }
+      if (!Number.isInteger(id)) throw new Error("download_failed");
+      return id;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   async function cancelAndSettle(id, rpc2, wait, reason) {
     await query(rpc2, "cancel", id);
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -22092,7 +22161,7 @@
       if (terminal(result)) throw new Error(reason);
       await wait(1e3);
     }
-    throw new Error("cancel_timeout");
+    throw Object.assign(new Error("cancel_timeout"), { pendingId: Promise.resolve(id) });
   }
   async function track(id, rpc2, wait, onProgress) {
     let failures = 0, highWater = -1, idle = 0, lastProgress = Date.now();
@@ -22122,8 +22191,7 @@
     }
   }
   async function downloadFile(url, filename, rpc2, wait = sleep, onProgress) {
-    const id = await rpc2("download", { url, filename });
-    if (!Number.isInteger(id)) throw new Error("download_failed");
+    const id = await startDownload(url, filename, rpc2);
     const result = await track(id, rpc2, wait, onProgress);
     if (result.state !== "complete") {
       const cancelled = result.error === "USER_CANCELED" || result.state.startsWith("cancel");
@@ -22139,13 +22207,31 @@
     }
     return result.filename || filename;
   }
+  async function releaseWhenSettled(url, pendingId, rpc2) {
+    const id = await pendingId;
+    if (Number.isInteger(id)) {
+      for (let delay = 1e3; ; delay = Math.min(delay * 2, 3e4)) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, delay);
+          timer?.unref?.();
+        });
+        if (terminal(await query(rpc2, "search", id))) break;
+      }
+    }
+    URL.revokeObjectURL(url);
+  }
   async function saveBlob(blob, filename, rpc2, wait, onProgress) {
     if (!blob?.size) throw new Error("\u6CA1\u6709\u53EF\u4FDD\u5B58\u7684\u5185\u5BB9\u3002");
     const url = URL.createObjectURL(blob);
+    let pendingId;
     try {
       return await downloadFile(url, filename, rpc2, wait, onProgress);
+    } catch (error) {
+      pendingId = error?.pendingId;
+      throw error;
     } finally {
-      URL.revokeObjectURL(url);
+      if (pendingId) defer(releaseWhenSettled(url, pendingId, rpc2));
+      else URL.revokeObjectURL(url);
     }
   }
   async function readChunks(size, chunk) {
@@ -22222,10 +22308,16 @@ ${packed}\uFF0C\u5355\u72EC\u4E0B\u8F7D ${bypass}\uFF0C\u4EC5\u7559\u94FE\u63A5 
         job.text = "\u5BFC\u51FA\u5931\u8D25\uFF0C" + detail;
       }).finally(() => {
         job.running = false;
-        expiry = setTimeout(() => {
-          if (state === job) rpc("dispose", { generation: job.generation }).catch(() => {
+        function disposeWhenIdle() {
+          if (state !== job) return;
+          if (hasPendingDownloads()) {
+            expiry = setTimeout(disposeWhenIdle, 1e4);
+            return;
+          }
+          rpc("dispose", { generation: job.generation }).catch(() => {
           });
-        }, 18e4);
+        }
+        expiry = setTimeout(disposeWhenIdle, 18e4);
       });
     }
     respond(state ?? null);

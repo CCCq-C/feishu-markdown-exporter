@@ -7,7 +7,7 @@ import { setTimeout as wait } from "node:timers/promises";
 
 // Run the bundled entry points in independent contexts. No browser profile,
 // network, or filesystem downloads are involved.
-test("popup request to worker, page, offscreen and download preserves bytes and releases the Blob", async () => {
+test("popup request to worker, page, offscreen and download preserves bytes and releases the Blob", async (t) => {
   const { outputFiles } = await build({
     entryPoints: ["src/background.js", "src/offscreen.js", "src/extractor.js"],
     outdir: "build", target: "chrome120", format: "iife", bundle: true, write: false,
@@ -150,4 +150,41 @@ test("popup request to worker, page, offscreen and download preserves bytes and 
   assert.equal(latest.value.text, summary);
   expirations.at(-1)();
   assert.equal((await popup.sendMessage({ target: "worker", type: "status" })).value, null);
+
+  await t.test("a timed-out start frees the job but keeps the offscreen Blob alive past idle expiry", async () => {
+    rootBlockModel.children = [{ id: "body", type: "text", zoneState: { allText: "body" } }];
+    const timers = new Map();
+    const schedule = offscreen.setTimeout;
+    offscreen.setTimeout = (fn, ms) => {
+      if (![30000, 180000, 10000, 1000].includes(ms)) return schedule(fn, ms);
+      timers.set(ms, fn);
+      return -1;
+    };
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+    let late, cancelled, state = "in_progress";
+    worker.downloads.download = () => new Promise((resolve) => { late = resolve; });
+    worker.downloads.cancel = async (id) => { cancelled = id; };
+    worker.downloads.search = async () => [{ state }];
+    await popup.sendMessage({ target: "worker", type: "start", format: "markdown" });
+    for (let i = 0; i < 200 && !late; i++) await wait(5);
+    assert.ok(late);
+    timers.get(30000)();
+    await flush();
+    const status = await popup.sendMessage({ target: "worker", type: "status" });
+    assert.equal(status.value.running, false);
+    assert.match(status.value.text, /30 秒/);
+    timers.get(180000)();
+    await flush();
+    assert.ok(handlers.offscreen);
+    assert.equal(blobs.size, 1);
+    late(123);
+    await flush();
+    assert.equal(cancelled, 123);
+    state = "interrupted";
+    timers.get(1000)();
+    await flush();
+    assert.equal(blobs.size, 0);
+    timers.get(10000)();
+    assert.equal((await popup.sendMessage({ target: "worker", type: "status" })).value, null);
+  });
 });

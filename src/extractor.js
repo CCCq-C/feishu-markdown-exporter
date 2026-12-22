@@ -1,4 +1,4 @@
-import { blockId, childrenOf, createAssetIds, inlinePiece, isContainer, isNativeUrl, isStream, knownText, linkOf, mediaOf, mediaUrls, plain, reference } from "./model.js";
+import { allowed, blockId, childrenOf, createAssetIds, inlinePiece, isContainer, isNativeUrl, isStream, knownText, linkOf, mediaOf, mediaUrls, plain, reference } from "./model.js";
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const baseUrl = () => globalThis.location?.href;
@@ -14,8 +14,6 @@ export function checkedModel(model) {
   }
   return model;
 }
-const allowed = (obj) => !obj?.disableDownload && !obj?.disable_download &&
-  ![obj?.canDownload, obj?.can_download, obj?.downloadable, obj?.permissions?.download, obj?.permission?.can_download].includes(false);
 
 function simplifyOps(ops, id) {
   return (Array.isArray(ops) ? ops : []).map((op) => {
@@ -103,10 +101,11 @@ export function normalizeBlock(block, index = new Map(), pending = new Set(pendi
   }
   return root;
 
-  function visit(block, path) {
+  function visit(block, path, restricted = false) {
     if (!block || ancestors.has(block)) return null;
     ancestors.add(block);
     const originalId = blockId(block);
+    const blocked = restricted || !allowed(block) || !allowed(block.snapshot);
     const id = originalId || path;
     let type = plain(block.type) || plain(block.snapshot?.type) || "unknown";
     if (type === "fallback") type = plain(block.snapshot?.type) || type;
@@ -121,11 +120,14 @@ export function normalizeBlock(block, index = new Map(), pending = new Set(pendi
     };
     if (pending.has(block)) normalized.pending = true;
     if (mediaOf(normalized)) {
-      normalized.id = assetId(mediaOf(block) ? block : normalized, path);
+      const data = normalized.snapshot[type];
+      data.blocked ||= blocked;
+      normalized.id = assetId(mediaOf(block) ? block : normalized, path, data.blocked);
+      normalized.assetId = normalized.id;
       if (normalized.id !== originalId) normalized.originalId = originalId;
       if (!index.has(normalized.id)) index.set(normalized.id, { block, normalized });
     }
-    normalized.children = childrenOf(block).map((child, i) => visit(child, path + "-" + i)).filter(Boolean);
+    normalized.children = childrenOf(block).map((child, i) => visit(child, path + "-" + i, blocked)).filter(Boolean);
     ancestors.delete(block);
     return normalized;
   }
@@ -256,6 +258,7 @@ async function resolveResource({ block, normalized, ambiguous }, item, limit) {
   ];
   const tried = new Set();
   let failure;
+  let external;
   let oversized = item.size > limit || limit <= 0;
   for (const source of sources) {
     let value;
@@ -269,7 +272,7 @@ async function resolveResource({ block, normalized, ambiguous }, item, limit) {
     if (!value) continue;
     const url = isNativeUrl(value, baseUrl()) ? value : linkOf(value, baseUrl());
     if (!isNativeUrl(url, baseUrl())) {
-      failure ??= { reason: "external_embed" };
+      if (/^https?:/i.test(url)) external ||= { reason: "external_embed", url };
       continue;
     }
     if (tried.has(url)) continue;
@@ -282,7 +285,7 @@ async function resolveResource({ block, normalized, ambiguous }, item, limit) {
       continue;
     }
     try {
-      return { blob: await readResource(url, limit, item.kind) };
+      return { blob: await readResource(url, limit, item.kind), url: linkOf(url) };
     } catch (error) {
       const reason = error.message;
       if (reason === "stream_only") return { reason, url: linkOf(url) };
@@ -296,7 +299,7 @@ async function resolveResource({ block, normalized, ambiguous }, item, limit) {
       failure = { reason: !direct && item.kind === "video" && reason === "cors_blocked" ? "stream_only" : reason };
     }
   }
-  return failure || { reason: "expired_or_empty" };
+  return external || failure || { reason: "expired_or_empty" };
 }
 
 // Hold one bounded Blob in the page. executeScript results must be JSON-safe.
@@ -333,7 +336,7 @@ export function createSession() {
       if (!result.blob) return result;
       held = result.blob;
       expiry = setTimeout(release, 90000);
-      return { size: held.size, mime: held.type };
+      return { size: held.size, mime: held.type, url: result.url };
     },
     async chunk(offset) {
       if (!held || !Number.isSafeInteger(offset) || offset < 0 || offset >= held.size) fail("expired_or_empty");

@@ -4,26 +4,69 @@ export function blockId(block) {
   return typeof id === "string" || Number.isFinite(id) ? String(id).trim() : "";
 }
 
-function identity(block) {
+export const allowed = (obj) => !obj?.disableDownload && !obj?.disable_download &&
+  ![obj?.canDownload, obj?.can_download, obj?.downloadable, obj?.permissions?.download, obj?.permission?.can_download].includes(false);
+
+function identity(block, blocked) {
   const id = blockId(block);
   if (!id) return block;
   const item = mediaOf(block);
   // A reused block ID is not evidence that two different files are identical.
   return item ? JSON.stringify([id, item.kind, item.name, item.token, item.url, item.source,
-    item.mime, item.size, item.blocked, mediaUrls(block)]) : JSON.stringify([id]);
+    item.mime, item.size, blocked ?? item.blocked, mediaUrls(block)]) : JSON.stringify([id]);
+}
+
+function childSources(block) {
+  return [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children]
+    .filter((items) => Array.isArray(items) && items.length);
+}
+
+function completeness(block) {
+  // Equal-sized wrappers can contain an empty placeholder several levels down.
+  // Count actual content before structural nodes, visiting shared objects once.
+  const seen = new Set();
+  const stack = [block];
+  let content = 0;
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || seen.has(node)) continue;
+    seen.add(node);
+    const zone = node.zoneState || node.zone_state;
+    if (zone?.allText || zone?.all_text || zone?.content?.ops?.length || mediaOf(node) || blockReference(node)) content++;
+    for (const source of childSources(node)) for (const child of source) stack.push(child);
+  }
+  return { content, nodes: seen.size };
+}
+
+function moreComplete(candidate, current) {
+  if (candidate === current) return false;
+  const a = completeness(candidate), b = completeness(current);
+  return a.content > b.content || (a.content === b.content && a.nodes > b.nodes);
 }
 
 export function childrenOf(block) {
+  const sources = childSources(block);
+  if (sources.length < 2) return sources[0]?.filter(Boolean) || [];
   const children = [];
-  const seen = new Set();
-  for (const source of [block?.children, block?.synced_children, block?.innerBlockManager?.rootBlockModel?.children]) {
-    if (!Array.isArray(source)) continue;
+  // Match the nth occurrence only with the nth occurrence in another source.
+  // Keep every position in a single list, including repeated media references.
+  const positions = new Map();
+  for (const source of sources) {
+    const counts = new Map();
     for (const child of source) {
       if (!child) continue;
       const key = identity(child);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      children.push(child);
+      const occurrence = counts.get(key) || 0;
+      counts.set(key, occurrence + 1);
+      if (!positions.has(key)) positions.set(key, []);
+      const indices = positions.get(key);
+      const position = indices[occurrence];
+      if (position === undefined) {
+        indices.push(children.length);
+        children.push(child);
+      } else if (moreComplete(child, children[position])) {
+        children[position] = child;
+      }
     }
   }
   return children;
@@ -32,10 +75,11 @@ export function childrenOf(block) {
 // One registry per tree, shared by all descendants. A real ID may also look
 // exactly like a synthetic path, so reserve both in the same namespace.
 export function createAssetIds() {
-  const byIdentity = new Map();
+  const available = new Map(), restricted = new Map();
   const used = new Set();
-  return (block, path) => {
-    const key = identity(block);
+  return (block, path, blocked = mediaOf(block)?.blocked) => {
+    const byIdentity = blocked ? restricted : available;
+    const key = identity(block, blocked);
     if (byIdentity.has(key)) return byIdentity.get(key);
     const base = blockId(block) || path;
     let id = base;
@@ -155,13 +199,14 @@ export function mediaOf(block) {
   const video = type === "video" || mime.startsWith("video/") || /\.(?:mp4|mov|webm|avi|mkv|m4v|flv|m3u8|mpd)$/i.test(name);
   const kind = type === "image" ? "image" : video || (type === "media" && !mime.startsWith("audio/")) ? "video" : "file";
   const id = blockId(block);
-  const url = mediaUrls(block)[0] || "";
+  const urls = mediaUrls(block);
+  const url = urls.find((candidate) => isNativeUrl(candidate) && !isStream(candidate)) || urls[0] || "";
   return {
     id, kind, name: name || (kind === "image" ? "图片" : kind === "video" ? "视频" : "附件"),
     mime, size: Math.max(0, Number(data.size ?? data.file_size ?? data.fileSize) || 0),
     token: plain(data.token || data.file_token || data.fileToken), url,
     source: linkOf(data.source) || linkOf(data.link) || linkOf(data.url) || linkOf(url),
-    blocked: data.blocked === true || data.can_download === false || data.downloadable === false || snap.can_download === false,
+    blocked: data.blocked === true || !allowed(block) || !allowed(snap) || !allowed(data),
   };
 }
 

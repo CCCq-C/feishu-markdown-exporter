@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setImmediate as flush } from "node:timers/promises";
 import test from "node:test";
 import { isSupportedDocumentUrl } from "../src/background.js";
 import { downloadFile, readChunks, saveBlob } from "../src/download.js";
@@ -28,19 +29,27 @@ test("download waits for completion and returns actual renamed file", async () =
   assert.equal(filename, "clip (1).mp4");
 });
 
-test("interrupted and missing downloads fail, object URLs released on either outcome", async () => {
+test("missing download state retains Blob until interruption or completion is confirmed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const result of [null, { state: "interrupted" }, { state: "complete" }]) {
     let url;
+    let observed = result;
     const promise = saveBlob(new Blob(["test"]), "test.zip", async (method, args) => {
       if (method === "download") {
         url = args.url;
         assert.equal(await (await fetch(url)).text(), "test");
         return 9;
       }
-      return result;
+      return observed;
     }, async () => {});
     if (result?.state === "complete") assert.equal(await promise, "test.zip");
-    else if (!result) await assert.rejects(promise, /cancel_timeout/);
+    else if (!result) {
+      await assert.rejects(promise, /cancel_timeout/);
+      assert.equal(await (await fetch(url)).text(), "test");
+      observed = { state: "interrupted" };
+      t.mock.timers.tick(1000);
+      await flush();
+    }
     else await assert.rejects(promise, /download_interrupted/);
     await assert.rejects(fetch(url));
   }

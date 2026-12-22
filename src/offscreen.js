@@ -1,7 +1,7 @@
 import { prepareAssets, reasonLabel, reasons, sanitizeFilename } from "./assets.js";
 import { buildArchive } from "./archive.js";
 import { renderWord } from "./word.js";
-import { downloadFile, readChunks, saveBlob } from "./download.js";
+import { downloadFile, hasPendingDownloads, readChunks, saveBlob } from "./download.js";
 
 let state;
 let expiry;
@@ -63,9 +63,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }).finally(() => {
       job.running = false;
       // Keep a short summary available when the user reopens the popup.
-      expiry = setTimeout(() => {
-        if (state === job) rpc("dispose", { generation: job.generation }).catch(() => {});
-      }, 180000);
+      function disposeWhenIdle() {
+        if (state !== job) return;
+        if (hasPendingDownloads()) {
+          expiry = setTimeout(disposeWhenIdle, 10000);
+          return;
+        }
+        rpc("dispose", { generation: job.generation }).catch(() => {});
+      }
+      expiry = setTimeout(disposeWhenIdle, 180000);
     });
   }
   respond(state ?? null);

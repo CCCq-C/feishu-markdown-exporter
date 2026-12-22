@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const CHINA_NPM_REGISTRY = "https://registry.npmmirror.com";
-export const REQUIRED_PACKAGES = ["docx", "esbuild"];
+export const REQUIRED_PACKAGES = ["docx", "esbuild", "jszip"];
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -13,7 +13,7 @@ export function inspectEnvironment({
   commandAvailable = defaultCommandAvailable,
   packageAvailable = defaultPackageAvailable,
 } = {}) {
-  const checks = [nodeCheck(nodeVersion), commandCheck("npm", commandAvailable), commandCheck("zip", commandAvailable)];
+  const checks = [nodeCheck(nodeVersion), commandCheck("npm", commandAvailable)];
   const repairable = REQUIRED_PACKAGES.filter((name) => !packageAvailable(name));
   for (const name of REQUIRED_PACKAGES) {
     checks.splice(2, 0, {
@@ -59,23 +59,16 @@ function nodeCheck(version) {
 function commandCheck(name, commandAvailable) {
   const available = commandAvailable(name);
   if (available) return { id: name, label: `${name} command`, status: "ok" };
-  if (name === "npm") {
-    return {
-      id: name,
-      label: "npm command",
-      status: "manual",
-      nextCommand: "Install Node.js 20+ first; npm is included with Node.js.",
-    };
-  }
   return {
     id: name,
-    label: "zip command",
+    label: "npm command",
     status: "manual",
-    nextCommand: "macOS: xcode-select --install; Debian/Ubuntu: sudo apt-get install -y zip",
+    nextCommand: "Install Node.js 20+ first; npm is included with Node.js.",
   };
 }
 
 function defaultCommandAvailable(command) {
+  if (command === "npm" && process.env.npm_execpath) return existsSync(process.env.npm_execpath);
   const result = spawnSync(command, ["--version"], { stdio: "ignore" });
   return !result.error && result.status === 0;
 }

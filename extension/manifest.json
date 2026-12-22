@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Feishu Markdown Exporter",
-  "version": "0.1.0",
-  "description": "Export the currently readable Feishu or Lark document to Markdown.",
-  "permissions": ["activeTab", "scripting", "downloads"],
+  "version": "0.2.0",
+  "minimum_chrome_version": "120",
+  "description": "Export the current Feishu or Lark document to Markdown with local media (ZIP) or Word.",
+  "permissions": ["activeTab", "scripting", "downloads", "offscreen"],
   "background": {
     "service_worker": "build/background.js",
     "type": "module"

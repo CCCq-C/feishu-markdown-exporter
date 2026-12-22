@@ -5,7 +5,7 @@
 
 body {
   margin: 0;
-  min-width: 288px;
+  width: 340px;
   background: #ffffff;
 }
 
@@ -19,9 +19,18 @@ h1 {
 }
 
 #status {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
   min-height: 21px;
   margin: 0 0 14px;
   color: #4b5563;
+}
+
+select {
+  margin: 0 0 14px 6px;
+  padding: 5px;
+  font: inherit;
 }
 
 button {

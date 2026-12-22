@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import JSZip from "jszip";
 import test from "node:test";
 import { renderWord } from "../src/word.js";
 
@@ -28,17 +25,13 @@ test("renders a readable document into a valid Word package", async () => {
   assert.equal(blob.type, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
   assert.ok(blob.size > 500);
 
-  const directory = await mkdtemp(join(tmpdir(), "feishu-word-export-"));
-  const filename = join(directory, "export.docx");
-  try {
-    await writeFile(filename, Buffer.from(await blob.arrayBuffer()));
-    const documentXml = execFileSync("unzip", ["-p", filename, "word/document.xml"], { encoding: "utf8" });
-    assert.match(documentXml, /Getting started/);
-    assert.match(documentXml, /Use Markdown/);
-    assert.match(documentXml, /Answer/);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  const zip = await JSZip.loadAsync(await blob.arrayBuffer(), { checkCRC32: true });
+  const xml = await zip.file("word/document.xml").async("text");
+  assert.ok(zip.file("[Content_Types].xml"));
+  assert.ok(zip.file("_rels/.rels"));
+  assert.match(xml, /Getting started/);
+  assert.match(xml, /Use Markdown/);
+  assert.match(xml, /Answer/);
 });
 
 test("embeds a readable PNG image into the Word package", async () => {
@@ -55,13 +48,6 @@ test("embeds a readable PNG image into the Word package", async () => {
     base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLx4QAAAABJRU5ErkJggg==",
   }]);
 
-  const directory = await mkdtemp(join(tmpdir(), "feishu-word-image-"));
-  const filename = join(directory, "export.docx");
-  try {
-    await writeFile(filename, Buffer.from(await blob.arrayBuffer()));
-    const fileList = execFileSync("unzip", ["-l", filename], { encoding: "utf8" });
-    assert.match(fileList, /word\/media\/.*\.png/);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  const zip = await JSZip.loadAsync(await blob.arrayBuffer(), { checkCRC32: true });
+  assert.equal(zip.file(/^word\/media\/.*\.png$/).length, 1);
 });

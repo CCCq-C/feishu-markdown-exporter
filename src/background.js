@@ -1,141 +1,89 @@
-import { renderMarkdown } from "./markdown.js";
-import { renderWord } from "./word.js";
-
-const documentUrl = /^https:\/\/[^/]+\.(?:feishu\.cn|larkoffice\.com)\/(?:wiki|docx)\//;
+import { isNativeUrl } from "./model.js";
 
 export function isSupportedDocumentUrl(url) {
-  return documentUrl.test(url ?? "");
+  return isNativeUrl(url) && /^https:\/\/[^/]+\/(?:wiki|docx)\/[^/?#]+/i.test(url);
 }
 
-export function buildDownloadRequest(title, markdown) {
-  if (!markdown?.trim()) throw new Error("No readable document content was found on this page.");
-  const filename = `${sanitizeFilename(title)}.md`;
-  return {
-    url: `data:text/markdown;charset=utf-8,${encodeURIComponent(markdown)}`,
-    filename,
-    saveAs: false,
-  };
+let creating;
+async function hasOffscreen() {
+  return (await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length > 0;
 }
 
-export async function buildWordDownloadRequest(title, wordDocument) {
-  if (!wordDocument || wordDocument.size === 0) throw new Error("No readable document content was found on this page.");
-  return {
-    url: await blobToDataUrl(wordDocument),
-    filename: `${sanitizeFilename(title)}.docx`,
-    saveAs: false,
-  };
+async function ensureOffscreen() {
+  if (creating) return creating;
+  if (await hasOffscreen()) return;
+  creating ??= chrome.offscreen.createDocument({
+    url: "offscreen.html", reasons: ["BLOBS"],
+    justification: "在本机生成 Markdown ZIP 或 Word 文件，在下载结束后释放 Blob URL。",
+  }).finally(() => { creating = null; });
+  await creating;
 }
 
-export function collectImageAssets(documentModel) {
-  const assets = [];
-  const visit = (block) => {
-    if (!block) return;
-    if (block.type === "image" && block.id) {
-      assets.push({
-        id: block.id,
-        placeholder: `browser-asset://image/${block.id}`,
-        name: block.snapshot?.image?.name || "image.png",
-      });
-    }
-    const children = block.synced_children?.length ? block.synced_children : block.children;
-    for (const child of children ?? []) visit(child);
-  };
-  visit(documentModel?.root);
-  return assets;
-}
-
-export function rewriteAssetLinks(markdown, assets, folder) {
-  return assets.reduce((output, asset) => output.replaceAll(asset.placeholder, `${folder}/${asset.filename}`), markdown);
-}
-
-async function exportCurrentTab(format = "markdown") {
+async function start(format) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id || !isSupportedDocumentUrl(tab.url)) {
-    throw new Error("Open a readable Feishu or Lark Wiki/Docx document first.");
-  }
+  if (!tab?.id || !isSupportedDocumentUrl(tab.url)) throw new Error("请先打开可阅读的飞书或 Lark Wiki / Docx 文档。");
+  await ensureOffscreen();
+  return chrome.runtime.sendMessage({ target: "offscreen", type: "run", format, tabId: tab.id, pageUrl: tab.url });
+}
 
-  await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    files: ["src/extractor.js"],
-    world: "MAIN",
+async function page({ tabId, documentId, pageUrl, action, args }) {
+  const target = { tabId };
+  if (documentId) target.documentIds = [documentId];
+  if (action === "inject") {
+    const [injection] = await chrome.scripting.executeScript({ target, world: "MAIN", files: ["build/extractor.js"] });
+    if (!injection?.documentId) throw new Error("无法读取当前文档，请刷新重试。");
+    return injection.documentId;
+  }
+  if (!documentId || !["extract", "open", "chunk", "close"].includes(action)) throw new Error("文档已失效。");
+  const [result] = await chrome.scripting.executeScript({
+    target, world: "MAIN", args: [pageUrl, action, args],
+    func: async (expected, operation, params) => {
+      const url = new URL(expected);
+      if (location.origin !== url.origin || location.pathname !== url.pathname) return { error: "文档已切换，请重新导出。" };
+      try {
+        const value = await globalThis.__feishuMarkdownExtractor[operation](...params);
+        return { value: value ?? null };
+      } catch (error) {
+        return { error: error.message || "文档读取失败。" };
+      }
+    },
   });
-  const [injection] = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    world: "MAIN",
-    func: () => globalThis.__feishuMarkdownExtractor.extract(),
-  });
-  const documentModel = injection?.result;
-  const title = documentModel?.title;
-  const images = collectImageAssets(documentModel);
-  const downloadedImages = [];
-  const usedNames = new Set();
-  for (const image of images) {
-    const [imageInjection] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: "MAIN",
-      func: (blockId) => globalThis.__feishuMarkdownExtractor.extractImage(blockId),
-      args: [image.id],
-    });
-    const payload = imageInjection?.result;
-    if (!payload?.base64) continue;
-    const filename = uniqueFilename(payload.fileName || image.name, usedNames);
-    downloadedImages.push({ ...image, ...payload, fileName: filename, filename });
+  if (!result?.result || result.result.error) throw new Error(result?.result?.error || "文档读取失败。");
+  return result.result.value;
+}
+
+async function handle(message, sender) {
+  const runtime = chrome.runtime;
+  if (sender.id !== runtime.id) throw new Error("非法来源。");
+  if (sender.url === runtime.getURL("popup.html")) {
+    if (message.type === "start") return start(message.format === "word" ? "word" : "markdown");
+    if (message.type === "status") return await hasOffscreen() ? runtime.sendMessage({ target: "offscreen", type: "status" }) : null;
   }
-  if (format === "word") {
-    const request = await buildWordDownloadRequest(title, await renderWord(documentModel, downloadedImages));
-    await chrome.downloads.download(request);
-    return { filename: request.filename };
+  if (sender.url !== runtime.getURL("offscreen.html")) throw new Error("非法来源。");
+  switch (message.type) {
+    case "page": return page(message);
+    case "download": {
+      const { url, filename } = message;
+      if (!url.startsWith("blob:" + runtime.getURL("")) && !isNativeUrl(url)) throw new Error("非法资源地址。");
+      if (!filename || /[\\/:*?"<>|\u0000-\u001f]|\.\./.test(filename)) throw new Error("非法文件名。");
+      return chrome.downloads.download({ url, filename, saveAs: false, conflictAction: "uniquify" });
+    }
+    case "search": {
+      const [item] = await chrome.downloads.search({ id: message.id });
+      if (!item || item.byExtensionId && item.byExtensionId !== runtime.id) return null;
+      return { state: item.state, filename: item.filename?.split(/[\\/]/).pop(), error: item.error, mime: item.mime };
+    }
+    case "dispose":
+      await chrome.offscreen.closeDocument();
+      return null;
+    default: throw new Error("未知操作。");
   }
-
-  const assetsFolder = `${sanitizeFilename(title)}-assets`;
-  for (const image of downloadedImages) {
-    await chrome.downloads.download({
-      url: `data:${image.mimeType || "image/png"};base64,${image.base64}`,
-      filename: `${assetsFolder}/${image.filename}`,
-      saveAs: false,
-    });
-  }
-  const markdown = rewriteAssetLinks(renderMarkdown(documentModel), downloadedImages, assetsFolder)
-    .replaceAll("browser-asset://image/", "image-unavailable-");
-  const request = buildDownloadRequest(title, markdown);
-  await chrome.downloads.download(request);
-  return { filename: request.filename };
 }
 
-async function blobToDataUrl(blob) {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let index = 0; index < bytes.length; index += chunkSize) binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
-  return `data:${blob.type || "application/octet-stream"};base64,${btoa(binary)}`;
-}
-
-function sanitizeFilename(value) {
-  return String(value ?? "untitled")
-    .replace(/[<>:"/\\|?*]/g, "_")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 120) || "untitled";
-}
-
-function uniqueFilename(value, used) {
-  const safe = sanitizeFilename(value);
-  const dot = safe.lastIndexOf(".");
-  const stem = dot > 0 ? safe.slice(0, dot) : safe;
-  const extension = dot > 0 ? safe.slice(dot) : "";
-  let candidate = safe;
-  let index = 1;
-  while (used.has(candidate)) candidate = `${stem}-${index++}${extension}`;
-  used.add(candidate);
-  return candidate;
-}
-
-if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message?.type !== "export-current-tab") return undefined;
-    exportCurrentTab(message?.format)
-      .then((result) => sendResponse({ ok: true, ...result }))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
+if (typeof chrome !== "undefined") {
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message.target !== "worker") return;
+    handle(message, sender).then((value) => respond({ value }), (error) => respond({ error: error.message }));
     return true;
   });
 }

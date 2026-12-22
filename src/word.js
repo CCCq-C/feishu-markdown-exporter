@@ -12,6 +12,8 @@ import {
   UnderlineType,
   WidthType,
 } from "docx";
+import { assetFor, describeAsset } from "./assets.js";
+import { blockReference, childrenOf, inlinePiece, isContainer, isStream, linkOf, wordImageType } from "./model.js";
 
 const WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const headingLevels = [
@@ -24,12 +26,14 @@ const headingLevels = [
 ];
 
 export async function renderWord(documentModel, imageAssets = []) {
-  const assetsById = new Map(imageAssets.filter((asset) => asset?.id && asset?.base64).map((asset) => [asset.id, asset]));
-  const children = renderBlocks(documentModel?.root?.children ?? [], assetsById);
+  const assetsById = imageAssets instanceof Map ? imageAssets :
+    new Map(imageAssets.filter((asset) => asset?.id && asset?.base64).map((asset) => [String(asset.id), asset]));
+  const children = renderBlocks(childrenOf(documentModel?.root), assetsById);
+  if (!children.length) throw new Error("没有可导出的正文，请确认文档已加载。");
   const document = new Document({
     creator: "Feishu Markdown Exporter",
     title: String(documentModel?.title ?? "Untitled"),
-    sections: [{ children: children.length ? children : [new Paragraph("")] }],
+    sections: [{ children }],
   });
   const blob = await Packer.toBlob(document);
   return new Blob([blob], { type: WORD_MIME });
@@ -42,7 +46,22 @@ function renderBlocks(blocks, assetsById) {
 function renderBlock(block, assetsById) {
   const type = String(block?.type ?? "");
   const runs = renderInline(block?.zone_state?.content?.ops ?? []);
-  const children = renderBlocks(block?.children ?? block?.synced_children ?? [], assetsById);
+  const children = renderBlocks(childrenOf(block), assetsById);
+  const item = assetFor(block, assetsById);
+  if (item) {
+    const image = renderImage(item);
+    if (image) return [image, ...children];
+    const { title, note, url } = describeAsset(item);
+    return [linkedParagraph(title, url, note), ...children];
+  }
+  const ref = blockReference(block);
+  if (ref) {
+    const title = ref.label + (ref.title ? " · " + ref.title : "");
+    const note = ref.fallback ? "原文位置" : isStream(ref.url) || type === "stream_only" ? "流媒体，仅保留链接" :
+      ["iframe", "embed", "external_link"].includes(type) ? "仅保留链接" : "";
+    return [linkedParagraph(title, ref.url, [note, ref.description].filter(Boolean).join(" · ")), ...children];
+  }
+  if (!runs.length && block.zone_state?.all_text) runs.push(new TextRun(block.zone_state.all_text));
   const heading = /^heading([1-9])$/.exec(type);
 
   if (heading) return [new Paragraph({ heading: headingLevels[Math.min(Number(heading[1]), 6) - 1], children: runs }), ...children];
@@ -57,32 +76,32 @@ function renderBlock(block, assetsById) {
     return [new Paragraph({ children: [new TextRun(marker), ...runs] }), ...children];
   }
   if (type === "quote") return [new Paragraph({ indent: { left: 480 }, border: { left: { color: "9CA3AF", size: 12, space: 8, style: "single" } }, children: runs }), ...children];
-  if (type === "code") return [new Paragraph({ shading: { fill: "F3F4F6" }, children: [new TextRun({ text: textFromRuns(block?.zone_state?.content?.ops ?? []), font: "Menlo" })] }), ...children];
+  if (type === "code") return [new Paragraph({ shading: { fill: "F3F4F6" }, children: [new TextRun({ text: textFromRuns(block?.zone_state?.content?.ops ?? []) || block.zone_state?.all_text || "", font: "Menlo" })] }), ...children];
   if (type === "table") return [...renderTable(block?.snapshot?.rows), ...children];
-  if (type === "image") return [...renderImage(block, assetsById), ...children];
-  if (type === "file") return [new Paragraph({ children: fileRuns(block?.snapshot?.file) }), ...children];
+  if (type === "divider") return [new Paragraph("————————"), ...children];
   if (runs.length) return [new Paragraph({ children: runs }), ...children];
+  if (!children.length && type === "synced_reference") return [new Paragraph("（同步块未加载）")];
+  if (!children.length && !isContainer(type)) return [new Paragraph("（未支持的内容：" + type + "）")];
   return children;
 }
 
 function renderInline(ops) {
   return ops.flatMap((op) => {
-    const attributes = op?.attributes ?? {};
+    const { text, link, attributes } = inlinePiece(op);
     const run = new TextRun({
-      text: String(op?.insert ?? ""),
+      text,
       bold: Boolean(attributes.bold),
       italics: Boolean(attributes.italic),
       strike: Boolean(attributes.strikethrough),
       underline: attributes.underline ? { type: UnderlineType.SINGLE } : undefined,
     });
-    const link = typeof attributes.link === "string" ? attributes.link : attributes.link?.url;
     return link ? [new ExternalHyperlink({ link, children: [run] })] : [run];
   });
 }
 
 function renderTable(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return [];
-  const normalized = rows.filter(Array.isArray);
+  const normalized = rows.filter((row) => Array.isArray(row) && row.length);
   if (!normalized.length) return [];
   return [new Table({
     width: { size: 100, type: WidthType.PERCENTAGE },
@@ -95,24 +114,32 @@ function renderTable(rows) {
   })];
 }
 
-function renderImage(block, assetsById) {
-  const asset = assetsById.get(block?.id);
-  if (!asset) return [new Paragraph({ children: [new TextRun(`[${block?.snapshot?.image?.name ?? "Image unavailable"}]`)] })];
-  const type = imageType(asset.mimeType);
-  if (!type) return [new Paragraph({ children: [new TextRun(`[${asset.fileName ?? "Image"}: unsupported image type]`)] })];
-  return [new Paragraph({
-    children: [new ImageRun({
-      data: base64ToBytes(asset.base64),
-      type,
-      transformation: { width: 600, height: 400 },
-      altText: { title: asset.fileName ?? "Image", description: asset.fileName ?? "Image", name: asset.fileName ?? "Image" },
-    })],
-  })];
+function renderImage(asset) {
+  if (asset.kind && asset.kind !== "image") return null;
+  const type = wordImageType(asset.mime || asset.mimeType);
+  if (!type || (!asset.bytes?.length && !asset.base64)) return null;
+  try {
+    const name = asset.filename || asset.fileName || asset.name;
+    return new Paragraph({
+      children: [new ImageRun({
+        data: asset.bytes || base64ToBytes(asset.base64),
+        type,
+        transformation: { width: 600, height: 400 },
+        altText: { title: name, description: name, name },
+      })],
+    });
+  } catch {
+    return null;
+  }
 }
 
-function fileRuns(file) {
-  if (!file?.url) return [new TextRun(file?.name ?? "")];
-  return [new ExternalHyperlink({ link: file.url, children: [new TextRun({ text: file.name ?? "Attachment", color: "0563C1", underline: { type: UnderlineType.SINGLE } })] })];
+function linkedParagraph(title, url, note) {
+  const link = linkOf(url);
+  const children = [link ? new ExternalHyperlink({
+    link, children: [new TextRun({ text: title, color: "0563C1", underline: { type: UnderlineType.SINGLE } })],
+  }) : new TextRun(title)];
+  if (note) children.push(new TextRun("（" + note + "）"));
+  return new Paragraph({ children });
 }
 
 function firstSequence(block) {
@@ -121,15 +148,6 @@ function firstSequence(block) {
 
 function textFromRuns(ops) {
   return ops.map((op) => String(op?.insert ?? "")).join("");
-}
-
-function imageType(mimeType) {
-  const mime = String(mimeType ?? "").toLowerCase();
-  if (mime === "image/jpeg" || mime === "image/jpg") return "jpg";
-  if (mime === "image/png") return "png";
-  if (mime === "image/gif") return "gif";
-  if (mime === "image/bmp") return "bmp";
-  return undefined;
 }
 
 function base64ToBytes(base64) {

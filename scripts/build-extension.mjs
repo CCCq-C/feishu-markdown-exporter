@@ -9,9 +9,9 @@ const output = resolve(root, "build");
 await rm(output, { recursive: true, force: true });
 await mkdir(output, { recursive: true });
 await build({
-  entryPoints: [resolve(root, "src/background.js"), resolve(root, "src/popup.js")],
+  entryPoints: ["background", "popup", "offscreen", "extractor"].map((name) => resolve(root, "src", name + ".js")),
   bundle: true,
-  format: "esm",
+  format: "iife",
   target: "chrome120",
   outdir: output,
   legalComments: "none",

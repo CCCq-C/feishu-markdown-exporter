@@ -12,9 +12,11 @@ test("package script selects only Chrome runtime files", () => {
   assert.deepEqual(JSON.parse(result.stdout), [
     "manifest.json",
     "popup.html",
+    "offscreen.html",
     "build/background.js",
     "build/popup.js",
-    "src/extractor.js",
+    "build/offscreen.js",
+    "build/extractor.js",
     "src/popup.css",
   ]);
 });

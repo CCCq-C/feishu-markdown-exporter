@@ -26,7 +26,9 @@ export function setupProject({
 }
 
 function defaultRunNpm(args) {
-  const result = spawnSync("npm", args, { stdio: "inherit" });
+  const result = process.env.npm_execpath
+    ? spawnSync(process.execPath, [process.env.npm_execpath, ...args], { stdio: "inherit" })
+    : spawnSync("npm", args, { stdio: "inherit" });
   if (result.error || result.status !== 0) throw result.error || new Error(`npm exited with code ${result.status}`);
 }
 

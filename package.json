@@ -1,6 +1,6 @@
 {
   "name": "feishu-markdown-exporter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,7 +11,8 @@
     "package": "node scripts/package-extension.mjs"
   },
   "dependencies": {
-    "docx": "^9.7.1"
+    "docx": "^9.7.1",
+    "jszip": "^3.10.1"
   },
   "devDependencies": {
     "esbuild": "^0.28.2"

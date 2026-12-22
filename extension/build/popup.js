@@ -1,18 +1,29 @@
-// src/popup.js
-var button = document.querySelector("#export");
-var status = document.querySelector("#status");
-var format = document.querySelector("#format");
-button.addEventListener("click", async () => {
-  button.disabled = true;
-  format.disabled = true;
-  const selectedFormat = format.value;
-  status.textContent = `\u6B63\u5728\u8BFB\u53D6\u5E76\u751F\u6210 ${selectedFormat === "word" ? "Word" : "Markdown"}\u2026`;
-  const response = await chrome.runtime.sendMessage({ type: "export-current-tab", format: selectedFormat });
-  if (response?.ok) {
-    status.textContent = `\u5DF2\u4E0B\u8F7D\uFF1A${response.filename}`;
-  } else {
-    status.textContent = response?.error ?? "\u5BFC\u51FA\u5931\u8D25\uFF0C\u8BF7\u5237\u65B0\u6587\u6863\u540E\u91CD\u8BD5\u3002";
+(() => {
+  // src/popup.js
+  var button = document.querySelector("#export");
+  var status = document.querySelector("#status");
+  var format = document.querySelector("#format");
+  var hint = document.querySelector("#hint");
+  var defaultHint = hint.textContent;
+  format.addEventListener("change", () => {
+    hint.textContent = format.value === "word" ? "Word \u5185\u5D4C\u5E38\u89C1\u56FE\u7247\uFF0C\u89C6\u9891\u548C\u9644\u4EF6\u4FDD\u7559\u94FE\u63A5\u3002" : defaultHint;
+  });
+  var timer;
+  async function refresh(type = "status") {
+    clearTimeout(timer);
+    button.disabled = format.disabled = true;
+    try {
+      const response = await chrome.runtime.sendMessage({ target: "worker", type, format: format.value });
+      if (response?.error) throw new Error(response.error);
+      const state = response?.value;
+      status.textContent = state?.text || "\u51C6\u5907\u5C31\u7EEA";
+      button.disabled = format.disabled = Boolean(state?.running);
+      if (state?.running) timer = setTimeout(refresh, 600);
+    } catch (error) {
+      status.textContent = error.message || "\u5BFC\u51FA\u5931\u8D25\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5\u3002";
+      button.disabled = format.disabled = false;
+    }
   }
-  button.disabled = false;
-  format.disabled = false;
-});
+  button.addEventListener("click", () => refresh("start"));
+  refresh();
+})();

@@ -1,18 +1,28 @@
 const button = document.querySelector("#export");
 const status = document.querySelector("#status");
 const format = document.querySelector("#format");
-
-button.addEventListener("click", async () => {
-  button.disabled = true;
-  format.disabled = true;
-  const selectedFormat = format.value;
-  status.textContent = `正在读取并生成 ${selectedFormat === "word" ? "Word" : "Markdown"}…`;
-  const response = await chrome.runtime.sendMessage({ type: "export-current-tab", format: selectedFormat });
-  if (response?.ok) {
-    status.textContent = `已下载：${response.filename}`;
-  } else {
-    status.textContent = response?.error ?? "导出失败，请刷新文档后重试。";
-  }
-  button.disabled = false;
-  format.disabled = false;
+const hint = document.querySelector("#hint");
+const defaultHint = hint.textContent;
+format.addEventListener("change", () => {
+  hint.textContent = format.value === "word" ? "Word 内嵌常见图片，视频和附件保留链接。" : defaultHint;
 });
+
+let timer;
+async function refresh(type = "status") {
+  clearTimeout(timer);
+  button.disabled = format.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ target: "worker", type, format: format.value });
+    if (response?.error) throw new Error(response.error);
+    const state = response?.value;
+    status.textContent = state?.text || "准备就绪";
+    button.disabled = format.disabled = Boolean(state?.running);
+    if (state?.running) timer = setTimeout(refresh, 600);
+  } catch (error) {
+    status.textContent = error.message || "导出失败，请刷新后重试。";
+    button.disabled = format.disabled = false;
+  }
+}
+
+button.addEventListener("click", () => refresh("start"));
+refresh();

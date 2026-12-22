@@ -30,12 +30,12 @@ test("marks missing npm packages as repairable with the local setup command", ()
 test("marks missing system prerequisites as manual without hiding repairable packages", () => {
   const report = inspectEnvironment({
     nodeVersion: "18.20.0",
-    commandAvailable: (name) => name !== "zip",
+    commandAvailable: (name) => name !== "npm",
     packageAvailable: (name) => name !== "esbuild",
   });
 
   assert.equal(report.status, "manual");
   assert.deepEqual(report.repairable, ["esbuild"]);
   assert.match(report.checks.find((check) => check.id === "node").nextCommand, /NVM_NODEJS_ORG_MIRROR/);
-  assert.match(report.checks.find((check) => check.id === "zip").nextCommand, /zip/);
+  assert.match(report.checks.find((check) => check.id === "npm").nextCommand, /npm/);
 });

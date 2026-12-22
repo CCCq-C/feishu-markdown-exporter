@@ -1,4 +1,5 @@
-import { copyFile, mkdir, rm } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import JSZip from "jszip";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,9 +8,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const files = [
   "manifest.json",
   "popup.html",
+  "offscreen.html",
   "build/background.js",
   "build/popup.js",
-  "src/extractor.js",
+  "build/offscreen.js",
+  "build/extractor.js",
   "src/popup.css",
 ];
 
@@ -36,9 +39,10 @@ if (process.argv.includes("--list")) {
     await copyFile(resolve(root, file), target);
   }
 
-  const chromeZip = spawnSync("zip", ["-r", "-q", chromeArchive, "extension"], { cwd: root, encoding: "utf8" });
-  if (chromeZip.status !== 0) throw new Error(chromeZip.stderr || "Could not create Chrome user ZIP.");
-  const webStoreZip = spawnSync("zip", ["-r", "-q", webStoreArchive, "."], { cwd: extension, encoding: "utf8" });
-  if (webStoreZip.status !== 0) throw new Error(webStoreZip.stderr || "Could not create Chrome Web Store ZIP.");
+  for (const [path, prefix] of [[chromeArchive, "extension/"], [webStoreArchive, ""]]) {
+    const zip = new JSZip();
+    for (const file of files) zip.file(prefix + file, await readFile(resolve(extension, file)));
+    await writeFile(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }));
+  }
   process.stdout.write(`${chromeArchive}\n${webStoreArchive}\n`);
 }
